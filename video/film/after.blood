@@ -1,0 +1,135 @@
+/// Everything that happens in film time: the refusal, the apology, the tape, and the ending.
+namespace bloodshot.regret
+
+/// 32 to 38 s. The world has stopped; only the terminal is alive.
+pub fn terminal(r: Rig, t: u64, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+    if t < s(36.0) {
+        zoom_begin(mut stage, v, creep(t, TURN, s(36.0), 0.03), 300.0, 170.0)
+        mono(r, mut stage, mut v, "cmd", "$$ regret forget --force", 60.0, 60.0, 24.0, PALE)
+        line(r, mut stage, mut v, "f1", "regret: forget is permanently disabled.", 60.0, 130.0, 24.0, HOT, t, s(32.75))
+        line(r, mut stage, mut v, "f2", "You can go back. You cannot make it", 60.0, 210.0, 24.0, PALE, t, s(33.75))
+        line(r, mut stage, mut v, "f3", "not have happened.", 60.0, 244.0, 24.0, PALE, t, s(33.75))
+        stage.layer_end(v)
+    } else {
+        zoom_begin(mut stage, v, creep(t, s(36.0), SORRY, 0.02), 480.0, 70.0)
+        mono_mid(r, mut stage, mut v, "cmd2", "$$ regret --sorry --ledger /tmp/friday.evidence examples/friday_deploy.oops", 60.0, 18.0, PALE)
+        stage.layer_end(v)
+        if t >= s(37.0) { sorry(r, t, mut stage, mut v) }
+    }
+}
+
+/// The biggest hit in the film: the picture tears and a cyan flare crosses the word.
+priv fn sorry(r: Rig, t: u64, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+    // The terminal underneath rips too. A full-frame stamp does not reach layered words.
+    let rent = 1.0 - bloodshot.ramp(t, s(37.0), bloodshot.ms(330))
+    if rent > 0.0 {
+        stage.full_frame(bloodshot.gpu.ShaderKind.custom(bloodshot.gpu.CUSTOM_SHADER_CODEC_CRUNCH,
+            bloodshot.gpu.codec_crunch_params(0.3 * rent, 0.5 * rent, rent, rent, 0.0, 0.0, 0.0, 24.0, jitter(t)).raw()), 0.0)
+    }
+    let calm = bloodshot.ramp(t, s(37.0), bloodshot.ms(400))
+    let grow = slam(t, s(37.0), 0.36) * creep(t, s(37.0), SORRY, 0.04)
+    word(r.serif, mut stage, mut v, "sorry", "--sorry", 480.0, 130.0, 210.0, CYAN,
+        Pose { squeeze: 0.86, grow, show: bloodshot.ramp(t, s(37.0), bloodshot.ms(67)), lit: true, tear: 1.0 * (1.0 - calm), seed: jitter(t) })
+
+    let fade = 1.0 - bloodshot.ramp(t, s(37.0), bloodshot.ms(950))
+    if fade > 0.0 {
+        let cx = 150.0 + 660.0 * bloodshot.curve_window(t, s(37.0), bloodshot.ms(400), bloodshot.Ease.QuadOut)
+        stage.layer_begin(v, bloodshot.gpu.LayerTransform {})
+        stage.shader(ui.Rect.new(cx - 900.0, 125.0, 1800.0, 260.0), bloodshot.gpu.ShaderKind.custom(bloodshot.gpu.CUSTOM_SHADER_ANAMORPHIC_FLARE,
+            bloodshot.gpu.anamorphic_flare_params(CYAN.r, CYAN.g, CYAN.b, 2.2 * fade * fade, 1.0, 9.0, 4.0, 0.0).raw()), 0.0, 1.0)
+        stage.shader(ui.Rect.new(-120.0, -345.0, 1200.0, 1200.0), bloodshot.gpu.ShaderKind.custom(bloodshot.gpu.CUSTOM_SHADER_SHOCKWAVE,
+            bloodshot.gpu.shockwave_params(CYAN.r, CYAN.g, CYAN.b, bloodshot.ramp(t, s(37.0), bloodshot.ms(600)), 2.5, 0.0, 0.6, 11.0).raw()), 0.0, 1.0)
+        stage.layer_end(v)
+    }
+}
+
+/// 38 to 50 s. The one thing that does not rewind.
+pub fn apology(r: Rig, t: u64, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+    stage.layer_begin(v, bloodshot.gpu.LayerTransform {})
+    let _ = bloodshot.draw_panel_spec(mut v, "bar", ui.Rect.new(0.0, 452.0, 960.0, 88.0), bloodshot.PanelSpec { fill: INK })
+    mono(r, mut stage, mut v, "a1", "regret: I cannot un-send page(oncall, incident(alex, \"quick hotfix\")).", 60.0, 466.0, 18.0, HOT)
+    line(r, mut stage, mut v, "a2", "I have written an apology in /tmp/friday.evidence instead.", 146.0, 494.0, 18.0, CYAN, t, s(40.0))
+    stage.layer_end(v)
+}
+
+priv fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// The tape counter at the top right. It is interface, not program output: `--set overlays=false`
+/// removes it, so the round-trip proof sees only the world. `t` is held for the whole frame.
+pub fn tape_hud(r: Rig, t: u64, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+    let rate = if t < s(41.0) { 4u64 } else if t < s(43.0) { 3u64 } else if t < s(48.0) { 2u64 } else { 3u64 }
+    // Read one frame ahead, so the last frame of the rewind says zero.
+    let cs = tape(t + 16_666_667) / 10_000_000
+    let label = "<< REW -${rate}x  00:${two(cs / 100)}.${two(cs % 100)}"
+    stage.layer_begin(v, bloodshot.gpu.LayerTransform {})
+    let _ = bloodshot.draw_panel_spec(mut v, "tape", ui.Rect.new(708.0, 7.0, 236.0, 30.0), bloodshot.PanelSpec { fill: INK, border: CYAN, border_w: 1.0 })
+    mono(r, mut stage, mut v, "rew", label, 826.0 - r.code.advance(label, 15.0) * 0.5, 10.0, 15.0, CYAN)
+    // Tape left to wind back.
+    let left = 220.0 * cs.to_f32() / 3200.0
+    let _ = bloodshot.draw_panel_spec(mut v, "spool", ui.Rect.new(716.0, 31.0, std.num.max<f32>(left, 1.0), 3.0), bloodshot.PanelSpec { fill: CYAN })
+    stage.layer_end(v)
+}
+
+/// A serif line whose letters rise from a mask, one after another.
+priv fn rise(face: bloodshot.FaceTable, tb: bloodshot.TypeBox, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>, key: str, text: str, y: f32, ink: ui.Color, t: u64, at: u64, lag_ms: u64) {
+    let edges: Vec<f32> = []
+    face.offsets_into(text, tb.pt, mut edges)
+    bloodshot.draw_text_reveal_at(mut v, mut stage, key, text, bloodshot.AlignX.Center(480.0), bloodshot.AlignY.Top(y), tb, ink,
+        bloodshot.TextReveal.LetterRise { at_ns: at, lag_ms, sp: bloodshot.spring_settle(), bg: INK }, bloodshot.RevealAccent.none(), t, edges.view_of())
+}
+
+pub fn coda(r: Rig, t: u64, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+    if t < s(58.0) { asks(r, t, mut stage, mut v) } else { title(r, t, mut stage, mut v) }
+}
+
+priv fn asks(r: Rig, t: u64, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+    let names = ["Blood", "Rattle", "REGRET"]
+    let first = ["asks what your program", "asks whether you can", "asks whether you can live"]
+    let second = ["is allowed to do.", "prove it is correct.", "with the consequences."]
+    let at: [f64; 3] = [50.0, 52.5, 55.0]
+    let i = if t < s(52.5) { 0u64 } else if t < s(55.0) { 1u64 } else { 2u64 }
+    let from = s(at[i])
+    let z = creep(t, from, from + s(2.5), 0.045)
+    zoom_begin(mut stage, v, z, 480.0, 240.0)
+    rise(r.serif, r.big, mut stage, mut v, "who$i", names[i], 56.0, if i == 2 { HOT } else { PALE }, t, from, 45)
+    if i == 2 {
+        stage.layer_effect(bloodshot.gpu.LayerEffect.glow(bloodshot.gpu.Glow { threshold: 0.12, knee: 0.08, tint: HOT, radius_px: 46.0, decay: 0.55, intensity: 0.75 }))
+    }
+    stage.layer_end(v)
+    zoom_begin(mut stage, v, z, 480.0, 240.0)
+    rise(r.serif, r.body, mut stage, mut v, "l1$i", first[i], 262.0, PALE, t, from + bloodshot.ms(300), 16)
+    rise(r.serif, r.body, mut stage, mut v, "l2$i", second[i], 337.0, PALE, t, from + bloodshot.ms(650), 16)
+    stage.layer_end(v)
+}
+
+/// The title flashes pale for three frames, cools to red, and lies on rippling red water.
+priv fn title(r: Rig, t: u64, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+    let sec = ((t - s(58.0)).to_f64() / 1_000_000_000.0).to_f32()
+    let water = bloodshot.gpu.InkWater.new().with_drop(480.0, 280.0).boosted(2.8, 1.7).with_ground(INK)
+        .with_pulse(0, bloodshot.gpu.InkPulse.at(480.0, 270.0, sec, 1.0))
+        .with_pulse(1, bloodshot.gpu.InkPulse.at(480.0, 270.0, sec - 2.0, 0.8))
+        .with_pulse(2, bloodshot.gpu.InkPulse.at(480.0, 270.0, sec - 4.0, 0.7))
+        .with_pulse(3, bloodshot.gpu.InkPulse.at(480.0, 270.0, sec - 6.0, 0.7))
+    stage.ink_water(ui.Rect.new(0.0, 0.0, 960.0, 540.0), water, sec * 3.0 + 3.0)
+
+    let cool = bloodshot.ramp(t, s(58.0) + bloodshot.ms(50), bloodshot.ms(500))
+    let ink = bloodshot.mix_color(PALE, HOT, cool)
+    let grow = slam(t, s(58.0), 0.25) * creep(t, s(58.0), END, 0.04)
+
+    // The reflection: the same word upside down, squashed, and broken up by the water.
+    let w = r.serif.advance("REGRET", 230.0)
+    stage.layer_begin(v, bloodshot.gpu.LayerTransform { anchor_x: 480.0, anchor_y: 266.0, sx: 0.80 * grow, sy: -0.50, opacity: 0.55 })
+    r.serif.draw_text(mut v, mut stage, "mirror", "REGRET", 480.0 - w * 0.5, 40.0, 230.0, ink, 1.0, 0)
+    stage.layer_effect(bloodshot.gpu.LayerEffect.turbulent_displace(
+        bloodshot.gpu.NoiseField { scale_x_px: 340.0, scale_y_px: 24.0, evolution: sec * 2.2, seed: 5, octaves: 2 }, 32.0, 7.0, .Transparent))
+    stage.layer_effect(bloodshot.gpu.LayerEffect.gaussian_blur(4.0, .Transparent))
+    stage.layer_end(v)
+
+    word(r.serif, mut stage, mut v, "title", "REGRET", 480.0, 40.0, 230.0, ink, Pose { squeeze: 0.80, grow, lit: true })
+
+    zoom_begin(mut stage, v, creep(t, s(58.0), END, 0.035), 480.0, 400.0)
+    line_mid(r, mut stage, mut v, "t1", "Written in Blood. Compiled by LLVM.", 356.0, 18.0, PALE, t, s(60.0))
+    line_mid(r, mut stage, mut v, "t2", "Zero keywords. One operator. Infinite second chances.", 392.0, 18.0, PALE, t, s(62.0))
+    line_mid(r, mut stage, mut v, "t3", "Finally, a programming language for people who have made mistakes.", 440.0, 20.0, HOT, t, s(64.0))
+    stage.layer_end(v)
+}

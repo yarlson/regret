@@ -1,0 +1,223 @@
+namespace regret
+
+/// The longest symbol or variable name, in bytes.
+pub const MAX_NAME: u64 = 255
+
+@derive(Copy, Eq)
+pub enum TokenKind {
+    Name,
+    Quoted,
+    Variable,
+    Exchange,
+    Open,
+    Close,
+    Comma,
+    End,
+}
+
+pub struct Token {
+    pub kind: TokenKind
+    pub span: Span
+    /// The name a `Name`, `Quoted` or `Variable` token spells; empty otherwise.
+    pub text: str
+}
+
+pub fn is_name_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+priv fn is_name_byte(b: u8) -> bool {
+    is_name_start(b) || b == '_'
+}
+
+/// The end of the run of name bytes starting at `from`.
+priv fn name_end(text: str, from: u64) -> u64 {
+    let at = from
+    while at < text.len() && is_name_byte(text.byte(at)) {
+        at += 1
+    }
+    at
+}
+
+/// Whether `name` can be written without quotes.
+pub fn is_bare_name(name: str) -> bool {
+    !name.is_empty() && name.len() <= MAX_NAME && is_name_start(name.byte(0)) && name_end(name, 0) == name.len()
+}
+
+priv fn span_of(start: u64, end: u64) -> Span {
+    Span { start: start.to_u32(), end: end.to_u32() }
+}
+
+priv fn refuse(src: Source, at: u64, message: str, hint: str) -> Diagnostic {
+    Diagnostic.incoherent(message, hint, src.locate(span_of(at, at)))
+}
+
+priv fn forgetting(src: Source, at: u64) -> Diagnostic {
+    refuse(src, at, "A bare `_` names nothing.", "You are asking me to forget.")
+}
+
+priv fn assignment(src: Source, at: u64) -> Diagnostic {
+    refuse(src, at, "`=` is not part of REGRET. The only operator is `<->`.", "Nothing is assigned here. Things only become.")
+}
+
+/// The first byte at or after `from` that is not whitespace or comment.
+priv fn skip_trivia(text: str, from: u64) -> u64 {
+    let at = from
+    while at < text.len() {
+        let b = text.byte(at)
+        if b == '#' {
+            while at < text.len() && text.byte(at) != '\n' {
+                at += 1
+            }
+        } else if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            at += 1
+        } else {
+            break
+        }
+    }
+    at
+}
+
+priv fn unexpected(src: Source, at: u64) -> Diagnostic {
+    let lead = src.text.byte(at)
+    if lead < 32 || lead == 127 {
+        return refuse(src, at, "Unexpected control character.", "")
+    }
+    let width: u64 = if lead >= 0xF0 {
+        4
+    } else if lead >= 0xE0 {
+        3
+    } else if lead >= 0xC0 {
+        2
+    } else {
+        1
+    }
+    let found: view str = src.text[at..at + width]
+    refuse(src, at, "Unexpected character `$found`.", "")
+}
+
+/// A `Name` or `Variable` whose name starts at `from`; the token starts at `start`.
+priv fn lex_name(src: Source, kind: TokenKind, start: u64, from: u64) -> Token fails { Diagnostic } {
+    let end = name_end(src.text, from)
+    if end == from + 1 && src.text.byte(from) == '_' {
+        fail forgetting(src, start)
+    }
+    if end == from || !is_name_start(src.text.byte(from)) {
+        let message = if kind == .Variable {
+            "`$$` needs a name right after it, starting with a letter or digit."
+        } else {
+            "Names start with a letter or digit."
+        }
+        fail refuse(src, start, message, "")
+    }
+    if end - from > MAX_NAME {
+        fail refuse(src, start, "Names are at most $MAX_NAME bytes long.", "")
+    }
+    let text: view str = src.text[from..end]
+    Token { kind, span: span_of(start, end), text: text.to_owned() }
+}
+
+priv fn lex_quoted(src: Source, start: u64) -> Token fails { Diagnostic } {
+    let text = src.text.clone()
+    let name = ""
+    let at = start + 1
+    let chunk = at
+    loop {
+        if at >= text.len() {
+            fail refuse(src, start, "This quoted name never ends.", "")
+        }
+        let b = text.byte(at)
+        if b == '"' {
+            break
+        }
+        if b == 0 {
+            fail refuse(src, at, "A quoted name cannot contain NUL.", "")
+        }
+        if b == '\\' {
+            name.push(text[chunk..at])
+            let escape: u8 = if at + 1 < text.len() {
+                text.byte(at + 1)
+            } else {
+                0
+            }
+            if escape == '"' {
+                name.push("\"")
+            } else if escape == '\\' {
+                name.push("\\")
+            } else if escape == 'n' {
+                name.push("\n")
+            } else if escape == 't' {
+                name.push("\t")
+            } else {
+                fail refuse(src, at, "Unknown escape. Only \\\" \\\\ \\n and \\t exist.", "")
+            }
+            at += 2
+            chunk = at
+        } else {
+            at += 1
+        }
+    }
+    name.push(text[chunk..at])
+    // Unlike a bare name, a quoted one may be empty.
+    if name.len() > MAX_NAME {
+        fail refuse(src, start, "A quoted name is at most $MAX_NAME bytes long.", "")
+    }
+    Token { kind: .Quoted, span: span_of(start, at + 1), text: name }
+}
+
+priv fn punctuation(kind: TokenKind, start: u64, width: u64) -> Token {
+    Token { kind, span: span_of(start, start + width), text: "" }
+}
+
+priv fn lex_token(src: Source, start: u64) -> Token fails { Diagnostic } {
+    let b = src.text.byte(start)
+    let next: u8 = if start + 1 < src.text.len() {
+        src.text.byte(start + 1)
+    } else {
+        0
+    }
+    if b == '(' {
+        punctuation(.Open, start, 1)
+    } else if b == ')' {
+        punctuation(.Close, start, 1)
+    } else if b == ',' {
+        punctuation(.Comma, start, 1)
+    } else if b == '"' {
+        lex_quoted(src, start)?
+    } else if b == '$' {
+        lex_name(src, .Variable, start, start + 1)?
+    } else if is_name_start(b) || b == '_' {
+        lex_name(src, .Name, start, start)?
+    } else if b == '<' {
+        let rest: view str = src.text[start..]
+        if rest.starts_with("<->") {
+            punctuation(.Exchange, start, 3)
+        } else if next == '=' {
+            fail assignment(src, start)
+        } else {
+            fail refuse(src, start, "The only operator is `<->`.", "")
+        }
+    } else if b == '-' && next == '>' {
+        fail refuse(src, start, "`->` only goes one way. The only operator is `<->`.", "And how do we get back?")
+    } else if b == '=' {
+        fail assignment(src, start)
+    } else {
+        fail unexpected(src, start)
+    }
+}
+
+/// Splits `src` into tokens, the last of which is always `End`.
+pub fn lex(src: Source) -> Vec<Token> fails { Diagnostic } {
+    if src.text.len() >= std.u32.MAX.to_u64() {
+        fail refuse(src, 0, "This file is too large.", "")
+    }
+    let tokens: Vec<Token> = []
+    let at = skip_trivia(src.text, 0)
+    while at < src.text.len() {
+        let token = lex_token(src, at)?
+        at = skip_trivia(src.text, token.span.end.to_u64())
+        tokens.push(move token)
+    }
+    tokens.push(punctuation(.End, at, 0))
+    tokens
+}

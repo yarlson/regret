@@ -1,0 +1,9 @@
+build/
+.blood/
+/regret
+video/out/
+*.evidence
+*.ll
+*.bc
+*.o
+.DS_Store

@@ -1,0 +1,5 @@
+# Move $n coins. A declined transfer stops half done; --sorry compensates.
+transfer($n, $from, $to)                <-> moving($n, zero, $from, $to)
+moving(coin($n), $m, coin($from), $to)  <-> moving($n, coin($m), $from, coin($to))
+moving(zero, $m, $from, $to)            <-> committed($m, $from, $to)
+moving(coin($n), $m, zero, $to)         <-> declined(coin($n), $m, $to)

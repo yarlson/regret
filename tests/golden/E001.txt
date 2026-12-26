@@ -1,0 +1,10 @@
+error[E001] irreversible decision
+
+  $document has disappeared.
+
+  Where exactly do you expect me to
+  get it from when we go backwards?
+
+  Think about what you've done.
+
+  at tests/golden/E001.oops:2:7

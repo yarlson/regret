@@ -1,0 +1,228 @@
+namespace regret
+
+/// The exit status of `regret args`, with `files` on an in-memory disk.
+priv fn status(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    run(args)
+}
+
+test "help and version succeed on stdout" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Process.Test, std.sys.Env.Empty } {
+        assert status(["--version"]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "regret 0.1.0\n"
+        assert status(["--help"]) == 0 && status(["-h"]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("regret check [--shapes] FILE.oops")
+    }
+}
+
+test "forgetting is permanently disabled" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Process.Test, std.sys.Env.Empty } {
+        assert status(["forget"]) == 7
+        assert status(["forget", "--force"]) == 7
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("forget is permanently disabled.")
+        assert status(["forget", "everything"]) == 2
+    }
+}
+
+test "usage mistakes exit 2" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Process.Test, std.sys.Env.Empty } {
+        assert status([]) == 2
+        assert status(["nonsense"]) == 2
+        assert status(["check"]) == 2
+        assert status(["check", "--loud", "a.oops"]) == 2
+        assert status(["check", "a.oops", "b.oops"]) == 2
+        assert status(["therapy", "--shapes", "a.oops"]) == 2
+        assert status(["check", "missing.oops"]) == 2
+        assert status(["therapy", "missing.oops"]) == 2
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("cannot read missing.oops")
+    }
+}
+
+test "backend commands check their operands before compiling" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Process.Test, std.sys.Env.Empty } {
+        for command in ["run", "--sorry", "build", "emit-ir", "blame", "debug"] {
+            assert status([command.clone()]) == 2
+        }
+        assert status(["run", "--input"]) == 2
+        assert status(["run", "--loud", "a.oops"]) == 2
+        assert status(["emit-ir", "--keep-ir", "a.oops"]) == 2
+        assert status(["a.oops"]) == 2
+        std.sys.write_text("s.oops", "shred($$document) <-> confetti\n")?
+        assert status(["s.oops"]) == 1
+        assert status(["build", "s.oops"]) == 1
+        std.sys.write_text("a.oops", "a <-> b\n")?
+        assert status(["build", "a.oops", "-o", "a.oops"]) == 2
+    }
+}
+
+test "emit-ir writes a module, with fixtures as its defaults" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Process.Test, std.sys.Env.Empty } {
+        std.sys.write_text("a.oops", "f($$x) <-> g($$x)\n")?
+        std.sys.write_text("a.in", "f(seed)")?
+        std.sys.write_text("a.out", "g(seed)")?
+        assert status(["emit-ir", "a.oops"]) == 0
+        let ir = std.sys.Stdio.Capture.stdout_text()?
+        assert ir.contains("target triple = \"arm64-apple-darwin\"")
+        assert ir.contains("c\"f(seed)\\00\"") && ir.contains("c\"g(seed)\\00\"")
+        assert status(["emit-ir", "a.oops", "-o", "a.ll"]) == 0
+        assert std.sys.Fs.read_text("a.ll")? == ir
+    }
+}
+
+test "no output may destroy a program" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Process.Test, std.sys.Env.Empty } {
+        let program = "a <-> b\n"
+        std.sys.write_text("a.oops", program)?
+        for command in ["build", "emit-ir"] {
+            for output in ["a.oops", "./a.oops", "other.oops", "OTHER.OOPS", "dir/../a.oops"] {
+                assert status([command.clone(), "./a.oops", "-o", output.clone()]) == 2
+            }
+        }
+        assert std.sys.Fs.read_text("a.oops")? == program
+        assert !std.sys.Fs.exists("other.oops")?
+        // The source need not be called *.oops to be protected.
+        std.sys.write_text("source", program)?
+        assert status(["emit-ir", "source", "-o", "./source"]) == 2
+        std.sys.write_text("x.ll", program)?
+        assert status(["build", "x.ll", "-o", "x", "--keep-ir"]) == 2
+        assert std.sys.Fs.read_text("x.ll")? == program
+        // Nor may the default output be one: `b.oops.oops` would build `b.oops`.
+        std.sys.write_text("b.oops.oops", program)?
+        assert status(["build", "b.oops.oops"]) == 2
+    }
+}
+
+test "an option is never the value of another option" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Process.Test, std.sys.Env.Empty } {
+        std.sys.write_text("a.oops", "a <-> b\n")?
+        for option in ["--input", "--input-file", "--ledger", "--outbox", "--steps", "--limit"] {
+            for value in ["--dry-run", "--sorry", "--outbox", "--ledger", "--trace", "--detect-cycles", "--steps", "--limit", "--input", "--input-file", "-o", "--keep-ir", "-O0", "-O2", "--shapes", "--help", "--version"] {
+                assert status(["a.oops", option.clone(), value.clone()]) == 2
+            }
+        }
+        assert status(["build", "a.oops", "-o", "--keep-ir"]) == 2
+        assert status(["therapy", "a.oops", "--input", "--limit"]) == 2
+        // Anything else is a value, `-` included: these reach the missing runtime.
+        assert status(["a.oops", "--input", "-"]) == 6
+        assert status(["a.oops", "--ledger", "-strange"]) == 6
+    }
+}
+
+test "options a command has no use for are refused" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Process.Test, std.sys.Env.Empty } {
+        std.sys.write_text("a.oops", "a <-> b\n")?
+        for option in ["--trace", "--detect-cycles", "--sorry"] {
+            assert status(["debug", option.clone(), "a.oops"]) == 2
+        }
+        assert status(["debug", "--steps", "1", "a.oops"]) == 2
+        for option in ["--trace", "--detect-cycles"] {
+            assert status(["blame", option.clone(), "a.oops"]) == 2
+        }
+        for option in ["--ledger", "--outbox"] {
+            assert status(["blame", option.clone(), "x", "a.oops"]) == 2
+        }
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("`--trace` does not apply to debug.")
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("`--outbox` does not apply to blame.")
+        // `blame --steps` is meaningful, so it gets as far as the missing runtime.
+        assert status(["blame", "--steps", "1", "a.oops"]) == 6
+    }
+}
+
+test "a run reads only the fixtures it can use" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Process.Test, std.sys.Env.Empty } {
+        // Status 3 is a bad fixture; 6 means lowering passed and no runtime was found.
+        std.sys.write_text("a.oops", "f($$x) <-> g($$x)\n")?
+        std.sys.Fs.write("a.out", [0xFF])?
+        assert status(["a.oops", "--input", "a"]) == 6
+        assert status(["a.oops", "--sorry", "--input-file", "t"]) == 6
+        assert status(["blame", "a.oops", "--input", "-"]) == 6
+        assert status(["debug", "a.oops", "--input", "a"]) == 6
+        assert status(["a.oops"]) == 6
+        assert status(["debug", "a.oops"]) == 6
+        assert status(["--sorry", "a.oops"]) == 3
+        assert status(["blame", "a.oops"]) == 3
+        assert status(["build", "a.oops"]) == 3
+        assert status(["therapy", "a.oops"]) == 3
+        std.sys.write_text("a.out", "g(seed)")?
+        std.sys.Fs.write("a.in", [0xFF])?
+        assert status(["--sorry", "a.oops"]) == 6
+        assert status(["a.oops"]) == 3
+        assert status(["a.oops", "--input", "a"]) == 6
+    }
+}
+
+test "a companion beginning is not paired with a lone rule's right side" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Process.Test, std.sys.Env.Empty } {
+        std.sys.write_text("a.oops", "a <-> b\n")?
+        assert status(["emit-ir", "a.oops"]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("@regret_default_bwd = constant ptr @.default.bwd")
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.write_text("a.in", "c")?
+        assert status(["emit-ir", "a.oops"]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("@regret_default_bwd = constant ptr null")
+    }
+}
+
+test "a missing runtime library is a backend failure" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Process.Test, std.sys.Env.Empty } {
+        std.sys.write_text("a.oops", "a <-> b\n")?
+        assert status(["run", "a.oops"]) == 6
+        assert status(["build", "a.oops"]) == 6
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("cannot find libregret_rt.a")
+    }
+}
+
+test "check accepts a lawful program" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Process.Test, std.sys.Env.Empty } {
+        std.sys.write_text("a.oops", "silence <-> hello(world)\n")?
+        assert status(["check", "a.oops"]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "a.oops: ok. Rules: 1. Everything here can be taken back.\n"
+        std.sys.Stdio.Capture.clear_stdout()
+        assert status(["check", "--shapes", "a.oops"]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("hello(world)")
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.write_text("w.oops", "a($$r) <-> outside($$r, nil, ok)\n")?
+        assert status(["check", "w.oops"]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("Rules: 1 (and one that belongs to the world).")
+    }
+}
+
+test "check refuses with diagnostics on stderr" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Process.Test, std.sys.Env.Empty } {
+        std.sys.write_text("s.oops", "shred($$document) <-> confetti\n")?
+        assert status(["check", "s.oops"]) == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("Think about what you've done.\n\n  at s.oops:1:7\n")
+        assert std.sys.Stdio.Capture.stdout_text()?.is_empty()
+        std.sys.write_text("p.oops", "a ->\n")?
+        assert status(["check", "p.oops"]) == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("And how do we get back?")
+        std.sys.Fs.write("u.oops", [0xFF])?
+        assert status(["check", "u.oops"]) == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("This file is not UTF-8 text.")
+    }
+}
+
+test "therapy exits like check" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Process.Test, std.sys.Env.Empty } {
+        std.sys.write_text("s.oops", "shred($$document) <-> confetti\n")?
+        assert status(["therapy", "s.oops"]) == 1
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("shred($$document) <-> confetti($$document)")
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.write_text("g.oops", "a <-> b\n")?
+        // The summary comes first; with no runtime library the rehearsal then fails.
+        assert status(["therapy", "g.oops"]) == 6
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("Not one of them forgets anything.")
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("Rehearsing from a synthesized beginning.")
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("cannot find libregret_rt.a")
+        assert status(["therapy", "--input", "a", "--limit", "3", "--detect-cycles", "g.oops"]) == 6
+        assert status(["therapy", "--input"]) == 2
+        assert status(["therapy", "--steps", "1", "g.oops"]) == 2
+        std.sys.write_text("p.oops", "f() <-> a\n")?
+        assert status(["therapy", "p.oops"]) == 1
+    }
+}
+
+test "unwritable output is an i/o failure" {
+    provide { std.sys.MemFs, std.sys.Stdio.BrokenPipe, std.sys.Process.Test, std.sys.Env.Empty } {
+        assert status(["--version"]) == 8
+    }
+}

@@ -1,0 +1,240 @@
+namespace regret
+
+test "E001 is said exactly" {
+    let expected = r"error[E001] irreversible decision
+
+  $document has disappeared.
+
+  Where exactly do you expect me to
+  get it from when we go backwards?
+
+  Think about what you've done.
+
+  at t.oops:1:7
+"
+    assert report(r"shred($document) <-> confetti") == expected
+}
+
+test "E002: nothing arrives unearned" {
+    let expected = r"error[E002] unearned arrival
+
+  $v came from nowhere.
+
+  Nothing on the left explains it.
+  Going backwards, I would have to destroy it.
+
+  Who gave you this?
+
+  at t.oops:1:9
+"
+    assert report(r"a <-> b($v)") == expected
+}
+
+test "E003: responsibility is not divided" {
+    let right = report(r"d($v) <-> e($v, $v)")
+    assert right.contains("error[E003] divided responsibility")
+    assert right.contains("$$v appears 2 times on the right.")
+    assert right.contains("When these copies disagree, which one will you believe?\n  One of each, please.")
+    assert right.contains("at t.oops:1:17")
+    let left = report(r"e($v, $v, $v) <-> d($v)")
+    assert left.contains("$$v appears 3 times on the left.")
+    assert codes(r"e($v, $v) <-> d($v, $v)") == "E003"
+}
+
+test "a variable repeated on one side only has disappeared" {
+    assert codes(r"f($x, $x) <-> a") == "E001"
+    assert codes(r"a <-> f($x, $x)") == "E002"
+}
+
+test "E004: a bare variable has considered nothing" {
+    let left = report(r"$x <-> f($x)")
+    assert left.contains("error[E004] insufficient evidence")
+    assert left.contains("The left side is only $$x.")
+    assert left.contains("A rule that applies to everything has not considered anything.\n  Give it a name.")
+    assert report(r"f($x) <-> $x").contains("The right side is only $$x.")
+    assert codes(r"$x <-> $x") == "E004"
+}
+
+test "E005 cites where the name was first given its arity" {
+    let expected = r"error[E005] inconsistent identity
+
+  p previously had 1 argument (at t.oops:1:1).
+  Here it has 2.
+
+  People change. Constructor arities do not.
+
+  at t.oops:2:7
+"
+    assert report("p(a) <-> q\nr <-> p(a, b)") == expected
+    assert report("p <-> q(p(a))").contains("p previously had 0 arguments")
+}
+
+test "E005 counts the outermost use as the first, as the source does" {
+    let found = report("f(f(a, b)) <-> c")
+    assert found.contains("f previously had 1 argument (at t.oops:1:1).\n  Here it has 2.")
+    assert found.contains("at t.oops:1:3")
+}
+
+test "E006 shows one term and both of its futures" {
+    let expected = r"error[E006] conflicted future
+
+  f(b, a)
+
+  could become left(b) (t.oops:1:1)
+  or right(a) (t.oops:2:1)
+
+  I will not choose your life for you.
+
+  at t.oops:2:1
+"
+    assert report("f($$x, a) <-> left($$x)\nf(b, $$x) <-> right($$x)") == expected
+}
+
+test "E007 shows one term and both of its pasts" {
+    let expected = r"error[E007] disputed past
+
+  out(b, a)
+
+  may have been l(b) (t.oops:1:1)
+  or r(a) (t.oops:2:1)
+
+  If two pasts explain the present,
+  neither can be returned to.
+
+  at t.oops:2:1
+"
+    assert report("l($$x) <-> out($$x, a)\nr($$x) <-> out(b, $$x)") == expected
+}
+
+test "witness atoms are fresh and numbered in order of appearance" {
+    let found = report("f($$x, $$y) <-> g($$x, $$y)\nf($$p, $$q) <-> h($$q, $$p, witness0)")
+    assert found.contains("f(witness1, witness2)")
+    assert found.contains("could become g(witness1, witness2) (t.oops:1:1)")
+    assert found.contains("or h(witness2, witness1, witness0) (t.oops:2:1)")
+}
+
+/// Whether the left sides of the first two rules of `text` unify.
+priv fn lefts_unify(text: str) -> bool fails { Diagnostic } {
+    let program = parse_program(source_of(text))?
+    unify(program, Ref.plain(program.rules[0].lhs), Ref.plain(program.rules[1].lhs)).is_some()
+}
+
+test "unification looks through nesting and chains of variables" {
+    assert lefts_unify(r"f(g($x), h) <-> a  f($y, $z) <-> b")?
+    assert lefts_unify(r"f($x, $x) <-> a  f($y, c) <-> b")?
+    assert !lefts_unify(r"f($x, $x) <-> a  f(d, c) <-> b")?
+    assert !lefts_unify(r"f(g(a)) <-> a  f(g(b)) <-> b")?
+}
+
+test "unification respects the occurs check" {
+    assert !lefts_unify(r"f($x, $x) <-> a  f(g($y), $y) <-> b")?
+    assert !lefts_unify(r"f($x, g($x)) <-> a  f($y, $y) <-> b")?
+}
+
+test "E008: staying put is not change" {
+    let expected = r"error[E008] empty gesture
+
+  Both sides of this rule are the same.
+
+  You have described staying put and called it change.
+
+  at t.oops:1:1
+"
+    assert report("a <-> a") == expected
+    assert codes(r#"f($x) <-> f($x)"#) == "E008"
+    assert codes(r"swap($a, $b) <-> swap($b, $a)") == ""
+}
+
+test "constants may appear on one side" {
+    assert codes(r"unlock(key, $door) <-> unlocked($door)") == ""
+}
+
+test "a rule that fails one law is not tried against the next" {
+    assert codes(r"f($x) <-> a  f($y) <-> b($y)") == "E001"
+    assert codes(r"f($x) <-> f($x)  f($y) <-> b($y)") == "E008"
+    assert codes(r"f(a) <-> b  f(a, $z) <-> d") == "E005"
+}
+
+test "diagnostics come by law, then by source order" {
+    let program = r"q($x) <-> q2  k <-> m  k <-> n  j <-> m  z <-> z  p($x) <-> p2"
+    assert codes(program) == "E001 E001 E008 E006 E007"
+    assert report(program) == report(program)
+}
+
+// ---- the world boundary ----
+
+priv fn linked(text: str) -> bool {
+    try {
+        has_world(accept(text)?.program)
+    } catch {
+        Diagnostic { code: _, body: _, at: _, rule: _ } => false,
+        Rejected { program: _, diagnostics: _ } => false,
+    }
+}
+
+test "outside(...) or did/2 brings in the world" {
+    assert linked(r"a($r, $d) <-> outside($r, $d, done)")
+    assert linked(r"seen(did($r, $d)) <-> filed(did($r, $d))")
+    assert !linked(r"a <-> b")
+    assert !linked(r"a($x) <-> did($x)")
+}
+
+test "the atom outside is harmless until the world is linked" {
+    assert codes(r#"go <-> "outside"  inside <-> did"#) == ""
+    assert !linked(r#"go <-> "outside""#)
+    let found = report("go <-> \"outside\"\nsend($$m) <-> outside($$m, nil, ok)")
+    assert found.contains("outside previously had 3 arguments (at <world>:0:0).\n  Here it has 0.")
+}
+
+test "the world's arities are the law once it is linked" {
+    assert report(r"a($x) <-> outside($x)").contains("outside previously had 3 arguments (at <world>:0:0).")
+    assert codes(r"a($r, $d) <-> outside($r, $d, ok)  inside($x) <-> b($x)") == "E005"
+}
+
+test "no rule may compete with the world" {
+    let future = report(r"outside($a, $b, $c) <-> mine($a, $b, $c)")
+    assert future.contains("error[E006] conflicted future")
+    assert future.contains("outside(witness0, witness1, witness2)")
+    assert future.contains("(<world>:0:0)")
+    assert future.contains("at t.oops:1:1")
+    let past = report("go($$t) <-> outside(x, nil, $$t)\nforge($$t, $$d) <-> inside($$t, $$d)")
+    assert past.contains("error[E007] disputed past")
+    assert past.contains("at t.oops:2:1")
+}
+
+priv fn tampers(text: str, verb: str) -> bool {
+    let found = report(text)
+    found.contains("error[E009] tampered evidence") && found.contains("This rule $verb did(...).")
+}
+
+test "E009: evidence cannot be created, destroyed or altered" {
+    let expected = r"error[E009] tampered evidence
+
+  This rule creates did(...).
+
+  Only the world may say what happened.
+  Even REGRET cannot unsend an email to your ex.
+  Keep the evidence.
+
+  at t.oops:1:1
+"
+    assert report(r"send($m) <-> did($m, nil)") == expected
+    assert tampers(r"f(did(a, b)) <-> g(a, b)", "destroys")
+    assert tampers(r"f(did(a, b)) <-> g(did(a, c))", "alters")
+    assert tampers(r"f(did($x, $y), $z) <-> g(did($x, $z), $y)", "alters")
+    assert tampers(r"f(did(a, b)) <-> g(did(a, b), did(a, b))", "creates")
+}
+
+test "intact evidence may travel anywhere" {
+    assert codes(r"f(did(a, $d), c) <-> g(c, h(did(a, $d)))") == ""
+    assert codes(r"f(did($a, $d), did(x, y)) <-> g(did(x, y), did($a, $d))") == ""
+    assert codes(r"inside(sent, $diary) <-> done($diary)") == ""
+}
+
+test "the world rule is appended and marked as the effect" {
+    let verified = accept(r"a($r) <-> outside($r, nil, ok)")?
+    assert verified.program.rules.len() == 2
+    assert verified.program.rules[0].effect_kind == 0 && verified.program.rules[1].effect_kind == 1
+    assert verified.program.written_rules() == 1
+    assert verified.program.rule_text(verified.program.rules[1]) == "outside($$request, $$diary, $$then) <-> inside($$then, did($$request, $$diary))"
+}

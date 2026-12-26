@@ -1,0 +1,14 @@
+# Deploy to prod at 5 PM on a Friday.
+# Forwards: applies every questionable change and pages on-call.
+# Backwards (--sorry): un-applies every change in reverse order,
+#   and writes an apology to on-call because REGRET cannot un-page them.
+friday($dev, $commit, $changes)
+  <-> deploy($dev, $commit, $changes, none)
+deploy($dev, $commit, change($c, $rest), $applied)
+  <-> deploy($dev, $commit, $rest, applied($c, $applied))
+deploy($dev, $commit, none, $applied)
+  <-> prod_on_fire($dev, $commit, $applied)
+prod_on_fire($dev, $commit, $applied)
+  <-> outside(page(oncall, incident($dev, $commit)), nothing, panic($applied))
+inside(panic($applied), $diary)
+  <-> postmortem($applied, $diary)

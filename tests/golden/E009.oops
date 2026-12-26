@@ -1,0 +1,2 @@
+# Only the world may write did(...).
+apologise($to) <-> did($to, nothing)

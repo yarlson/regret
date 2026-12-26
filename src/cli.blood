@@ -1,0 +1,644 @@
+namespace regret
+
+const VERSION: str = "0.1.0"
+
+const EXIT_OK: u8 = 0
+const EXIT_REFUSED: u8 = 1
+const EXIT_USAGE: u8 = 2
+/// How a compiled program says it met a cycle or a step limit.
+const EXIT_STOPPED: u8 = 4
+const EXIT_FORGET: u8 = 7
+const EXIT_IO: u8 = 8
+
+const USAGE: str = "REGRET: a programming language where every decision is reversible.
+
+usage:
+  regret [run] [OPTIONS] FILE.oops     compile and run forward
+  regret --sorry [OPTIONS] FILE.oops   compile and run backward
+  regret blame [OPTIONS] FILE.oops     say how you got here
+  regret debug [OPTIONS] FILE.oops     step in either direction
+  regret build FILE.oops [-o OUT] [--keep-ir] [-O0|-O2]
+  regret emit-ir FILE.oops [-o OUT]    print the LLVM IR
+  regret check [--shapes] FILE.oops    verify the three laws
+  regret therapy [OPTIONS] FILE.oops   explain what is wrong, or rehearse dry
+  regret forget [--force]              permanently disabled
+  regret --help | --version
+
+options for run, --sorry, blame and debug:
+  --input TERM | --input-file PATH     the starting term (--input - reads stdin,
+                                       but not under debug)
+  --limit N                            give up after N steps
+  --dry-run                            perform nothing
+  -O0 | -O2
+options for run, --sorry and blame:
+  --steps N                            run: exactly N steps; blame: at most N
+options for run, --sorry and debug:
+  --ledger PATH    --outbox CMD        where the evidence goes; who delivers
+options for run and --sorry:
+  --detect-cycles    --trace
+
+options for therapy:
+  --input TERM | --input-file PATH     the term to rehearse
+  --limit N    --detect-cycles         (cycles are always detected)
+
+A value may not be one of these options. OUT may not be the program itself,
+nor any file named *.oops.
+"
+
+/// Keeps the report of a program that never ends to a readable size.
+const REHEARSAL_LIMIT: str = "10000"
+
+priv fn say(text: str, status: u8) -> u8 needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(text)?
+        status
+    } catch {
+        std.sys.IoError { .. } => EXIT_IO,
+    }
+}
+
+priv fn complain(text: str, status: u8) -> u8 needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_err_bytes(text)?
+        status
+    } catch {
+        std.sys.IoError { .. } => EXIT_IO,
+    }
+}
+
+/// A file that never became a program; the reason has been reported.
+@derive(Copy)
+priv struct Unloadable {
+    status: u8
+}
+
+priv struct Loaded {
+    source: Source
+    program: Program
+}
+
+/// Reads and parses `path`, reporting any refusal.
+priv fn load(path: str) -> Loaded needs { std.sys.Fs, std.sys.Stdio } fails { Unloadable } {
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => {
+            fail Unloadable { status: complain("regret: cannot read $path\n", EXIT_USAGE) }
+        }
+        std.Malformed { .. } => {
+            let diagnostic = Diagnostic.incoherent("This file is not UTF-8 text.", "", "$path:1:1")
+            fail Unloadable { status: complain(diagnostic.render(), EXIT_REFUSED) }
+        }
+    }
+    let source = Source.new(path.clone(), move text)
+    let program = try {
+        parse_program(source)?
+    } catch {
+        diagnostic => {
+            fail Unloadable { status: complain(diagnostic.render(), EXIT_REFUSED) }
+        }
+    }
+    Loaded { source, program }
+}
+
+/// One file, and whether the command's optional flag was given.
+priv struct Invocation {
+    path: str
+    flagged: bool
+}
+
+priv fn invocation(args: Vec<str>, flag: str) -> Option<Invocation> {
+    let paths: Vec<str> = []
+    let flagged = false
+    for arg in args {
+        if !flag.is_empty() && arg == flag {
+            flagged = true
+        } else if arg.starts_with("-") {
+            return .None
+        } else {
+            paths.push(arg.clone())
+        }
+    }
+    if paths.len() != 1 {
+        return .None
+    }
+    .Some(Invocation { path: paths[0].clone(), flagged })
+}
+
+priv fn accepted(path: str, verified: VerifiedProgram) -> str {
+    let written = verified.program.written_rules()
+    let world = if has_world(verified.program) {
+        " (and one that belongs to the world)"
+    } else {
+        ""
+    }
+    "$path: ok. Rules: $written$world. Everything here can be taken back.\n"
+}
+
+priv fn check_command(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let .Some(request) = invocation(args, "--shapes") else {
+        return complain(USAGE, EXIT_USAGE)
+    }
+    let loaded = try {
+        load(request.path)?
+    } catch {
+        Unloadable { status } => {
+            return status
+        }
+    }
+    try {
+        let verified = verify(loaded.source, move loaded.program)?
+        if request.flagged {
+            say(format_shapes(loaded.source, verified), EXIT_OK)
+        } else {
+            say(accepted(request.path, verified), EXIT_OK)
+        }
+    } catch {
+        Rejected { program: _, diagnostics } => complain(render_all(diagnostics), EXIT_REFUSED),
+    }
+}
+
+priv struct TherapyRequest {
+    path: str
+    /// Options for the rehearsal, passed to the compiled program.
+    forwarded: Vec<str>
+    /// Whether the starting term was named on the command line.
+    given: bool
+    limited: bool
+}
+
+/// Whether `text` is one of our options, and so never the value of another: in
+/// `--ledger --dry-run` the ledger is missing, not named `--dry-run`.
+priv fn is_known_option(text: str) -> bool {
+    match text {
+        "--dry-run" | "--sorry" | "--outbox" | "--ledger" | "--trace" | "--detect-cycles" => true,
+        "--steps" | "--limit" | "--input" | "--input-file" | "--source-name" => true,
+        "-o" | "--keep-ir" | "-O0" | "-O2" | "--shapes" | "--force" => true,
+        "--help" | "-h" | "--version" => true,
+        "--blame" | "--debug" | "--rehearse" | "--fixture-in" | "--fixture-out" => true,
+        _ => false,
+    }
+}
+
+/// Whether an option at `at - 1` has a value at `at`.
+priv fn has_value(args: Vec<str>, at: u64) -> bool {
+    at < args.len() && !is_known_option(args[at])
+}
+
+priv fn therapy_request(args: Vec<str>) -> Option<TherapyRequest> {
+    let paths: Vec<str> = []
+    let forwarded: Vec<str> = []
+    let given = false
+    let limited = false
+    let i: u64 = 0
+    while i < args.len() {
+        let arg: view str = args[i]
+        if arg == "--detect-cycles" {
+            forwarded.push(arg.to_owned())
+        } else if arg == "--input" || arg == "--input-file" || arg == "--limit" {
+            if !has_value(args, i + 1) {
+                return .None
+            }
+            if arg == "--limit" {
+                limited = true
+            } else {
+                given = true
+            }
+            forwarded.push(arg.to_owned())
+            i += 1
+            forwarded.push(args[i].clone())
+        } else if arg.starts_with("-") {
+            return .None
+        } else {
+            paths.push(arg.to_owned())
+        }
+        i += 1
+    }
+    if paths.len() != 1 {
+        return .None
+    }
+    .Some(TherapyRequest { path: paths[0].clone(), forwarded, given, limited })
+}
+
+priv fn present(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Compiles a lawful program and walks it there and back without effects. The
+/// starting term is always named to it, so stdin is read only for `--input -`.
+priv fn rehearse(verified: VerifiedProgram, request: TherapyRequest) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let before = companion(request.path, "in")
+    let after = companion(request.path, "out")
+    let has_before = present(before)
+    let argv: Vec<str> = ["--rehearse"]
+    for option in request.forwarded {
+        argv.push(option.clone())
+    }
+    if !request.limited {
+        argv.push("--limit")
+        argv.push(REHEARSAL_LIMIT.clone())
+    }
+    let origin = "the term you gave"
+    if !request.given {
+        if has_before {
+            origin = before.clone()
+            argv.push("--input-file")
+            argv.push(before.clone())
+        } else {
+            let seed = ""
+            if verified.default_fwd is .Some(term) {
+                seed = term.clone()
+            }
+            origin = "a synthesized beginning"
+            if seed.is_empty() {
+                let .Some(made) = rehearsal_seed(verified) else {
+                    return say("\nThere is no term small enough to rehearse with. Give one with --input.\n", EXIT_OK)
+                }
+                seed = made.clone()
+                if verified.starts.is_empty() {
+                    origin = "a left side, there being no beginning"
+                }
+            }
+            argv.push("--input")
+            argv.push(seed)
+        }
+    }
+    if has_before && present(after) {
+        argv.push("--fixture-in")
+        argv.push(before.clone())
+        argv.push("--fixture-out")
+        argv.push(after.clone())
+    }
+    let announced = say("\nRehearsing from $origin. A dry run: nothing is performed.\n", EXIT_OK)
+    if announced != EXIT_OK {
+        return announced
+    }
+    try {
+        let ir = lower(verified, request.path, .Both)?
+        let status = compile_and_run(ir, .O2, argv)?
+        // A cycle or a limit is something to report, not a reason to refuse.
+        if status == EXIT_STOPPED {
+            EXIT_OK
+        } else {
+            status
+        }
+    } catch {
+        DriveError { status, message } => complain(message, status),
+    }
+}
+
+priv fn therapy_command(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let .Some(request) = therapy_request(args) else {
+        return complain(USAGE, EXIT_USAGE)
+    }
+    let loaded = try {
+        load(request.path)?
+    } catch {
+        Unloadable { status } => {
+            return status
+        }
+    }
+    try {
+        let verified = verify(loaded.source, move loaded.program)?
+        let summarized = say(reassure(loaded.source, verified), EXIT_OK)
+        if summarized != EXIT_OK {
+            return summarized
+        }
+        rehearse(verified, request)
+    } catch {
+        rejected => say(prescribe(loaded.source, move rejected), EXIT_REFUSED),
+    }
+}
+
+priv fn forget_command(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
+    for arg in args {
+        if arg != "--force" {
+            return complain(USAGE, EXIT_USAGE)
+        }
+    }
+    complain("regret: forget is permanently disabled.\n\n  You can go back. You cannot make it\n  not have happened.\n", EXIT_FORGET)
+}
+
+/// Loads, parses and verifies `path`, reporting any refusal.
+priv fn accepted_program(path: str) -> VerifiedProgram needs { std.sys.Fs, std.sys.Stdio } fails { Unloadable } {
+    let loaded = load(path)?
+    try {
+        verify(loaded.source, move loaded.program)?
+    } catch {
+        Rejected { program: _, diagnostics } => {
+            fail Unloadable { status: complain(render_all(diagnostics), EXIT_REFUSED) }
+        }
+    }
+}
+
+/// The options of `run` and its relatives, split into ours and the program's.
+priv struct RunRequest {
+    path: str
+    level: OptLevel
+    /// Passed to the compiled program, which validates their values.
+    forwarded: Vec<str>
+}
+
+priv fn takes_value(option: str) -> bool {
+    option == "--input" || option == "--input-file" || option == "--steps" || option == "--limit" || option == "--ledger" || option == "--outbox" || option == "--source-name"
+}
+
+priv fn is_switch(option: str) -> bool {
+    option == "--sorry" || option == "--detect-cycles" || option == "--trace" || option == "--dry-run"
+}
+
+priv fn run_request(args: Vec<str>) -> Option<RunRequest> {
+    let paths: Vec<str> = []
+    let forwarded: Vec<str> = []
+    let level: OptLevel = .O2
+    let i: u64 = 0
+    while i < args.len() {
+        let arg: view str = args[i]
+        if arg == "-O0" {
+            level = .O0
+        } else if arg == "-O2" {
+            level = .O2
+        } else if is_switch(arg) {
+            forwarded.push(arg.to_owned())
+        } else if takes_value(arg) {
+            if !has_value(args, i + 1) {
+                return .None
+            }
+            forwarded.push(arg.to_owned())
+            i += 1
+            forwarded.push(args[i].clone())
+        } else if arg.starts_with("-") {
+            return .None
+        } else {
+            paths.push(arg.to_owned())
+        }
+        i += 1
+    }
+    if paths.len() != 1 {
+        return .None
+    }
+    .Some(RunRequest { path: paths[0].clone(), level, forwarded })
+}
+
+/// The options among `forwarded` that mean nothing to the command `mode` implies.
+priv fn unsupported(mode: str, forwarded: Vec<str>) -> Option<str> {
+    for option in forwarded {
+        let never = if mode == "--blame" {
+            option == "--trace" || option == "--detect-cycles" || option == "--ledger" || option == "--outbox"
+        } else if mode == "--debug" {
+            option == "--trace" || option == "--detect-cycles" || option == "--steps" || option == "--sorry"
+        } else {
+            false
+        }
+        if never {
+            return .Some(option.clone())
+        }
+    }
+    .None
+}
+
+/// The fixtures a run needs: none if its starting term is on the command line.
+priv fn needed_defaults(mode: str, forwarded: Vec<str>) -> Defaults {
+    let backward = mode == "--blame"
+    for option in forwarded {
+        if option == "--input" || option == "--input-file" {
+            return .Unused
+        }
+        if option == "--sorry" {
+            backward = true
+        }
+    }
+    if backward {
+        .Backward
+    } else {
+        .Forward
+    }
+}
+
+/// Compiles the program and runs it; `mode` is the runtime flag the command implies.
+priv fn run_command(args: Vec<str>, mode: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let .Some(request) = run_request(args) else {
+        return complain(USAGE, EXIT_USAGE)
+    }
+    if unsupported(mode, request.forwarded) is .Some(option) {
+        let command: view str = mode[2..]
+        return complain("regret: `$option` does not apply to $command.\n", EXIT_USAGE)
+    }
+    let defaults = needed_defaults(mode, request.forwarded)
+    let verified = try {
+        accepted_program(request.path)?
+    } catch {
+        Unloadable { status } => {
+            return status
+        }
+    }
+    if !mode.is_empty() {
+        request.forwarded.push(mode.clone())
+    }
+    try {
+        let ir = lower(verified, request.path, defaults)?
+        compile_and_run(ir, request.level, request.forwarded)?
+    } catch {
+        DriveError { status, message } => complain(message, status),
+    }
+}
+
+/// The operands of `build` and `emit-ir`.
+priv struct BuildRequest {
+    path: str
+    output: Option<str>
+    level: OptLevel
+    keep_ir: bool
+}
+
+priv fn build_request(args: Vec<str>, building: bool) -> Option<BuildRequest> {
+    let paths: Vec<str> = []
+    let output: Option<str> = .None
+    let level: OptLevel = .O2
+    let keep_ir = false
+    let i: u64 = 0
+    while i < args.len() {
+        let arg: view str = args[i]
+        if arg == "-o" && has_value(args, i + 1) && output.is_none() {
+            i += 1
+            output = .Some(args[i].clone())
+        } else if building && arg == "-O0" {
+            level = .O0
+        } else if building && arg == "-O2" {
+            level = .O2
+        } else if building && arg == "--keep-ir" {
+            keep_ir = true
+        } else if arg.starts_with("-") {
+            return .None
+        } else {
+            paths.push(arg.to_owned())
+        }
+        i += 1
+    }
+    if paths.len() != 1 {
+        return .None
+    }
+    .Some(BuildRequest { path: paths[0].clone(), output, level, keep_ir })
+}
+
+priv fn write_file(path: str, text: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        std.sys.write_text(path, text)?
+        EXIT_OK
+    } catch {
+        std.sys.IoError { .. } => complain("regret: cannot write $path\n", EXIT_IO),
+    }
+}
+
+/// Whether `path` ends in `.oops`, in any case: some file systems ignore it.
+priv fn is_program_name(path: str) -> bool {
+    let suffix = ".oops"
+    if path.len() < suffix.len() {
+        return false
+    }
+    let from = path.len() - suffix.len()
+    for i in 0..suffix.len() {
+        // 0x20 lowers an ASCII letter and leaves `.` as it is.
+        if (path.byte(from + i) | 0x20) != suffix.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+/// `path` made absolute with its symbolic links followed, or unchanged.
+priv fn real_path(path: str) -> str needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.resolve(path)?
+    } catch {
+        std.sys.IoError { .. } => path.clone(),
+    }
+}
+
+/// Whether both paths exist and are one file: hard links, or names that differ
+/// only in case where the file system ignores it.
+priv fn same_file(first: str, second: str) -> bool needs { std.sys.Fs } {
+    try {
+        let one = std.sys.Fs.stat(real_path(first))?
+        let other = std.sys.Fs.stat(real_path(second))?
+        one.inode != 0 && one.dev == other.dev && one.inode == other.inode && one.inode_hi == other.inode_hi
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Why writing `output` would destroy a program, if it would.
+priv fn endangers(source: str, output: str) -> Option<str> needs { std.sys.Fs } {
+    let real = real_path(output)
+    if output == source || real == real_path(source) || same_file(source, output) {
+        .Some("regret: that would overwrite the program.\n")
+    } else if is_program_name(output) || is_program_name(real) {
+        .Some("regret: $output is a program's name; write somewhere else.\n")
+    } else {
+        .None
+    }
+}
+
+/// `FILE.oops` builds `FILE` in the current directory.
+priv fn default_output(path: str) -> str {
+    let name: view str = std.path.file_name_view(path) ?? path[0..]
+    if name.ends_with(".oops") {
+        name[0..name.len() - 5].clone()
+    } else {
+        "$name.bin"
+    }
+}
+
+priv fn emit_command(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let .Some(request) = build_request(args, false) else {
+        return complain(USAGE, EXIT_USAGE)
+    }
+    if request.output is .Some(output) && endangers(request.path, output) is .Some(reason) {
+        return complain(reason, EXIT_USAGE)
+    }
+    let verified = try {
+        accepted_program(request.path)?
+    } catch {
+        Unloadable { status } => {
+            return status
+        }
+    }
+    try {
+        let ir = lower(verified, request.path, .Both)?
+        if request.output is .Some(output) {
+            write_file(output, ir)
+        } else {
+            say(ir, EXIT_OK)
+        }
+    } catch {
+        DriveError { status, message } => complain(message, status),
+    }
+}
+
+priv fn build_command(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let .Some(request) = build_request(args, true) else {
+        return complain(USAGE, EXIT_USAGE)
+    }
+    let output = default_output(request.path)
+    if request.output is .Some(chosen) {
+        output = chosen.clone()
+    }
+    if endangers(request.path, output) is .Some(reason) {
+        return complain(reason, EXIT_USAGE)
+    }
+    // Checked before anything is compiled or written.
+    if request.keep_ir && endangers(request.path, "$output.ll") is .Some(reason) {
+        return complain(reason, EXIT_USAGE)
+    }
+    let verified = try {
+        accepted_program(request.path)?
+    } catch {
+        Unloadable { status } => {
+            return status
+        }
+    }
+    try {
+        let ir = lower(verified, request.path, .Both)?
+        if request.keep_ir {
+            let status = write_file("$output.ll", ir)
+            if status != EXIT_OK {
+                return status
+            }
+        }
+        build_binary(ir, output, request.level)?
+        EXIT_OK
+    } catch {
+        DriveError { status, message } => complain(message, status),
+    }
+}
+
+/// Runs one `regret` command line and returns its exit status.
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if args.is_empty() {
+        return complain(USAGE, EXIT_USAGE)
+    }
+    let command: view str = args[0]
+    let rest = args.slice(1, args.len())
+    match command {
+        "--help" | "-h" => say(USAGE, EXIT_OK),
+        "--version" => say("regret $VERSION\n", EXIT_OK),
+        "check" => check_command(rest),
+        "therapy" => therapy_command(rest),
+        "forget" => forget_command(rest),
+        "run" => run_command(rest, ""),
+        "blame" => run_command(rest, "--blame"),
+        "debug" => run_command(rest, "--debug"),
+        "build" => build_command(rest),
+        "emit-ir" => emit_command(rest),
+        // `regret [OPTIONS] FILE.oops`, with `--sorry` among the options.
+        _ => if command.ends_with(".oops") || command == "-O0" || command == "-O2" || is_switch(command) || takes_value(command) {
+            run_command(args, "")
+        } else {
+            complain("regret: unknown command `$command`\n\n$USAGE", EXIT_USAGE)
+        },
+    }
+}

@@ -1,0 +1,118 @@
+namespace regret
+
+/// Whether the constructor at `id` is `name` with `arity` arguments.
+priv fn is_compound(program: Program, id: u32, name: str, arity: u64) -> bool {
+    let node = program.nodes[id]
+    if node.kind is .Con(symbol) {
+        node.arity == arity && program.symbols[symbol - 1].name == name
+    } else {
+        false
+    }
+}
+
+/// A rule asks for the world by building `outside(...)` or holding `did/2`.
+priv fn touches_world(program: Program, id: u32) -> bool {
+    let node = program.nodes[id]
+    if node.kind is .Con(symbol) {
+        let name: view str = program.symbols[symbol - 1].name
+        (name == "outside" && node.arity >= 1) || (name == "did" && node.arity == 2)
+    } else {
+        false
+    }
+}
+
+priv fn needs_world(program: Program) -> bool {
+    for rule in program.rules {
+        for id in program.rule_terms(rule) {
+            if touches_world(program, id) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn variable(mut program: Program, binding: u32) -> u32 {
+    program.add_node(.Var(binding), [], Span.world())
+}
+
+/// Appends `outside($request, $diary, $then) <-> inside($then, did($request, $diary))`
+/// if any rule touches the world. Its arities become the law for those three names.
+pub fn link_world(mut program: Program) {
+    if !needs_world(program) {
+        return
+    }
+    let span = Span.world()
+    let outside = program.declare("outside", 3, span)
+    let inside = program.declare("inside", 2, span)
+    let did = program.declare("did", 2, span)
+    let request = program.add_binding("request")
+    let diary = program.add_binding("diary")
+    let then = program.add_binding("then")
+    let lhs_args: Vec<u32> = [variable(mut program, request), variable(mut program, diary), variable(mut program, then)]
+    let lhs = program.add_node(.Con(outside), lhs_args, span)
+    let did_args: Vec<u32> = [variable(mut program, request), variable(mut program, diary)]
+    let record = program.add_node(.Con(did), did_args, span)
+    let rhs_args: Vec<u32> = [variable(mut program, then), record]
+    let rhs = program.add_node(.Con(inside), rhs_args, span)
+    program.rules.push(Rule { lhs, rhs, span, effect_kind: WORLD_EFFECT })
+}
+
+/// Whether the host world rule is part of `program`.
+pub fn has_world(program: Program) -> bool {
+    for rule in program.rules {
+        if rule.is_world() {
+            return true
+        }
+    }
+    false
+}
+
+/// Collects the canonical text of each outermost `did(...)` in `id`.
+priv fn gather_evidence(program: Program, id: u32, mut out: Vec<str>) {
+    if is_compound(program, id, "did", 2) {
+        out.push(program.term_text(id))
+        return
+    }
+    for arg in program.args(id) {
+        gather_evidence(program, arg, mut out)
+    }
+}
+
+/// E009: a user rule must carry exactly the evidence it was given.
+pub fn check_evidence(src: Source, program: Program, index: u64) -> Option<Diagnostic> {
+    let rule = program.rules[index]
+    let before: Vec<str> = []
+    let after: Vec<str> = []
+    gather_evidence(program, rule.lhs, mut before)
+    gather_evidence(program, rule.rhs, mut after)
+    before.sort()
+    after.sort()
+    let i: u64 = 0
+    let j: u64 = 0
+    let lost = false
+    let gained = false
+    while i < before.len() || j < after.len() {
+        if j == after.len() || (i < before.len() && before[i] < after[j]) {
+            lost = true
+            i += 1
+        } else if i == before.len() || after[j] < before[i] {
+            gained = true
+            j += 1
+        } else {
+            i += 1
+            j += 1
+        }
+    }
+    if !lost && !gained {
+        return .None
+    }
+    let verb = if !lost {
+        "creates"
+    } else if !gained {
+        "destroys"
+    } else {
+        "alters"
+    }
+    .Some(Diagnostic.tampered(verb, src.locate(rule.span), index))
+}

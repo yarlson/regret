@@ -1,0 +1,85 @@
+namespace bloodshot.regret
+
+pub const HOT: ui.Color = ui.Color.srgb(255u8, 59u8, 43u8, 1.0)
+pub const PALE: ui.Color = ui.Color.srgb(255u8, 215u8, 200u8, 1.0)
+pub const MID: ui.Color = ui.Color.srgb(226u8, 66u8, 50u8, 1.0)
+pub const WASH: ui.Color = ui.Color.srgb(60u8, 6u8, 6u8, 1.0)
+pub const INK: ui.Color = ui.Color.srgb(4u8, 0u8, 1u8, 1.0)
+pub const CARD: ui.Color = ui.Color.srgb(244u8, 56u8, 40u8, 1.0)
+pub const DRIED: ui.Color = ui.Color.srgb(12u8, 0u8, 0u8, 1.0)
+pub const CYAN: ui.Color = ui.Color.srgb(120u8, 240u8, 255u8, 1.0)
+
+pub struct Rig {
+    pub serif: bloodshot.FaceTable, pub code: bloodshot.FaceTable
+    pub big: bloodshot.TypeBox, pub body: bloodshot.TypeBox
+    pub overlays: bool
+}
+
+/// How a word sits on screen. Everything here is a plain value of some clock.
+@derive(Copy)
+pub struct Pose {
+    pub squeeze: f32 = 1.0, pub grow: f32 = 1.0, pub dy: f32 = 0.0, pub turn: f32 = 0.0
+    pub show: f32 = 1.0, pub lit: bool = false, pub tear: f32 = 0.0, pub seed: f32 = 7.0
+}
+
+pub fn grade(card: bool, page: bool) -> bloodshot.gpu.CinemaGrade {
+    bloodshot.gpu.CinemaGrade {
+        bloom_intensity: if page { 0.05 } else { 0.16 }, bloom_radius_px: 40.0, halation_intensity: if page { 0.08 } else { 0.30 }, ca_px: 0.8, vignette: 0.30, grain: 0.022
+        ambient_rgb: ui.Color.srgb(34u8, 2u8, 3u8, 1.0), ambient_strength: if card { 0.0 } else { 0.55 }, ambient_radius: 0.6
+    }
+}
+
+/// Serif display word, centred on x. Drawn in its own layer.
+pub fn word(face: bloodshot.FaceTable, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>, key: str, text: str, x: f32, top: f32, pt: f32, ink: ui.Color, p: Pose) {
+    if p.show <= 0.0 { return }
+    let w = face.advance(text, pt)
+    stage.layer_begin(v, bloodshot.gpu.LayerTransform { anchor_x: x, anchor_y: top + pt * 0.6, ty: p.dy, rotate_deg: p.turn, sx: p.squeeze * p.grow, sy: p.grow, opacity: p.show })
+    face.draw_text(mut v, mut stage, key, text, x - w * 0.5, top, pt, ink, 1.0, 0)
+    if p.tear > 0.0 {
+        stage.shader(stage.canvas, bloodshot.gpu.ShaderKind.custom(bloodshot.gpu.CUSTOM_SHADER_CODEC_CRUNCH,
+            bloodshot.gpu.codec_crunch_params(0.0, 0.0, p.tear, p.tear, 0.0, 0.0, 0.0, 16.0, p.seed).raw()), 0.0, 1.0)
+    }
+    if p.lit {
+        stage.layer_effect(bloodshot.gpu.LayerEffect.glow(bloodshot.gpu.Glow { threshold: 0.12, knee: 0.08, tint: ink, radius_px: 46.0, decay: 0.55, intensity: 0.75 }))
+    }
+    stage.layer_end(v)
+}
+
+pub fn mono(r: Rig, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>, key: str, text: str, x: f32, y: f32, pt: f32, ink: ui.Color) {
+    r.code.draw_text(mut v, mut stage, key, text, x, y, pt, ink, 0.0, 0)
+}
+
+pub fn mono_mid(r: Rig, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>, key: str, text: str, y: f32, pt: f32, ink: ui.Color) {
+    mono(r, mut stage, mut v, key, text, 480.0 - r.code.advance(text, pt) * 0.5, y, pt, ink)
+}
+
+/// Mono text typed from `at`, 60 characters a second. In reverse it un-types.
+pub fn line(r: Rig, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>, key: str, text: str, x: f32, y: f32, pt: f32, ink: ui.Color, t: u64, at: u64) {
+    // Mounted as one space from the shot's first frame, so the verifier sees typing and not a pop.
+    let n = if t < at { 0 } else { (t - at) * 60 / 1_000_000_000 + 1 }
+    // The copy is ASCII, so a byte is a character.
+    mono(r, mut stage, mut v, key, if n == 0 { " " } else if n >= text.len() { text } else { text[0..n] }, x, y, pt, ink)
+}
+
+pub fn line_mid(r: Rig, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>, key: str, text: str, y: f32, pt: f32, ink: ui.Color, t: u64, at: u64) {
+    line(r, mut stage, mut v, key, text, 480.0 - r.code.advance(text, pt) * 0.5, y, pt, ink, t, at)
+}
+
+/// Overshoot-free landing from oversize.
+pub fn slam(t: u64, at: u64, extra: f32) -> f32 { 1.0 + extra * (1.0 - bloodshot.curve_window(t, at, bloodshot.ms(250), bloodshot.Ease.QuadOut)) }
+
+/// A slow push: 1.0 at `from`, `1.0 + amount` at `to`. Nothing on screen holds perfectly still.
+pub fn creep(t: u64, from: u64, to: u64, amount: f32) -> f32 { 1.0 + amount * bloodshot.ramp(t, from, to - from) }
+
+/// Opens a layer scaled about (x, y). Close it with `stage.layer_end(v)`.
+pub fn zoom_begin(mut stage: bloodshot.Stage, v: ui.View<bloodshot.PreviewMsg>, z: f32, x: f32, y: f32) {
+    stage.layer_begin(v, bloodshot.gpu.LayerTransform { anchor_x: x, anchor_y: y, sx: z, sy: z })
+}
+
+/// The picture rips for the first quarter second after `at`, then settles.
+pub fn rip(t: u64, at: u64, amount: f32) -> f32 {
+    if t < at { 0.0 } else { amount * (1.0 - bloodshot.curve_window(t, at, bloodshot.ms(250), bloodshot.Ease.QuadOut)) }
+}
+
+/// A new tear pattern ten times a second. Any faster reads as strobing.
+pub fn jitter(t: u64) -> f32 { (t * 10 / 1_000_000_000 % 61).to_f32() + 1.0 }

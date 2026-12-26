@@ -1,0 +1,9 @@
+# Run-length encoding over the alphabet {a, b}. The decoder comes free.
+encode($w)              <-> rle($w, done)
+rle(a($w), done)        <-> rle($w, as(one, done))
+rle(a($w), as($n, $r))  <-> rle($w, as(more($n), $r))
+rle(a($w), bs($n, $r))  <-> rle($w, as(one, bs($n, $r)))
+rle(b($w), done)        <-> rle($w, bs(one, done))
+rle(b($w), bs($n, $r))  <-> rle($w, bs(more($n), $r))
+rle(b($w), as($n, $r))  <-> rle($w, bs(one, as($n, $r)))
+rle(end, $r)            <-> encoded($r)

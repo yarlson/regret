@@ -1,0 +1,8 @@
+error[E004] insufficient evidence
+
+  The left side is only $anything.
+
+  A rule that applies to everything has not considered anything.
+  Give it a name.
+
+  at tests/golden/E004.oops:2:1

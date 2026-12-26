@@ -1,0 +1,118 @@
+namespace regret
+
+/// The therapy report for a refused `text`; empty if it was accepted. A parse
+/// error has no therapy, only its diagnostic.
+priv fn therapy_for(text: str) -> str {
+    let source = source_of(text)
+    try {
+        let program = parse_program(source)?
+        let _ = verify(source, move program)?
+        ""
+    } catch {
+        Diagnostic { code: _, body, at: _, rule: _ } => body.clone(),
+        rejected => prescribe(source, move rejected),
+    }
+}
+
+/// The first rewrite therapy proposes for `text`.
+priv fn advice(text: str) -> str {
+    let marker = "Have you tried:    "
+    for line in therapy_for(text).split("\n") {
+        let trimmed = line.trim()
+        if trimmed.starts_with(marker) {
+            return trimmed[marker.len()..].clone()
+        }
+    }
+    ""
+}
+
+/// Whether therapy proposes exactly `rewrite`, and the rewrite is accepted.
+priv fn heals(text: str, rewrite: str) -> bool {
+    advice(text) == rewrite && codes(rewrite) == ""
+}
+
+test "the shredder is told to keep the document" {
+    let found = therapy_for(r"shred($document) <-> confetti")
+    assert found.starts_with("therapy for t.oops\n\nerror[E001] irreversible decision\n")
+    assert found.contains("  You wrote:         shred($$document) <-> confetti\n")
+    assert heals(r"shred($document) <-> confetti", r"shred($document) <-> confetti($document)")
+}
+
+test "linearity is repaired without breaking arities" {
+    assert heals(r"a($x) <-> b($x, $y)", r"a($x, $y) <-> b($x, $y)")
+    assert heals(r"d($v) <-> e($v, $v)", r"d($v, $v_2) <-> e($v, $v_2)")
+    assert advice(r"f($x) <-> g  h <-> g") == r"f($x) <-> kept(g, $x)"
+    assert advice(r#"f($x) <-> "a b""#) == r#"f($x) <-> kept("a b", $x)"#
+    assert advice(r"f($x, $x, $x_2) <-> g($x_2)") == r"f($x, $x_3, $x_2) <-> g($x_2, $x, $x_3)"
+}
+
+test "a bare side is given a name" {
+    assert heals(r"$z <-> g($z)", r"given($z) <-> g($z)")
+    assert heals(r"$x <-> $x", r"given($x) <-> received($x)")
+}
+
+test "an arity clash is renamed apart" {
+    assert advice("p(a) <-> q  p(a, b) <-> r") == "p_2(a, b) <-> r"
+    assert advice("p(a) <-> q  p_2 <-> s  p(a, b) <-> r") == "p_2_2(a, b) <-> r"
+    assert advice(r"p(a) <-> q  p($x, $y) <-> r($x)") == r"p_2($x, $y) <-> r($x, $y)"
+}
+
+test "a suggested name is not one the program already uses" {
+    // `p_2` exists with the very arity wanted, so reusing it would be ambiguous.
+    let text = r"p(a) <-> q  p_2(a, b) <-> s  p(a, b) <-> r"
+    assert advice(text) == "p_2_2(a, b) <-> r"
+    assert codes(r"p(a) <-> q  p_2(a, b) <-> s  p_2_2(a, b) <-> r") == ""
+    assert advice(r"p(a) <-> q  p_2(a, b) <-> s  p_2_2 <-> t  p(a, b) <-> r") == "p_2_3(a, b) <-> r"
+}
+
+test "rules with the same wrong size are told the same new name" {
+    let found = therapy_for(r"p(a) <-> q  p(a, b) <-> r  p(c, d) <-> t")
+    assert found.contains("p_2(a, b) <-> r") && found.contains("p_2(c, d) <-> t")
+    assert codes(r"p(a) <-> q  p_2(a, b) <-> r  p_2(c, d) <-> t") == ""
+}
+
+test "an ambiguity is renamed apart" {
+    assert advice(r"f($x, a) <-> left($x)  f(b, $y) <-> right($y)") == r"f_2(b, $y) <-> right($y)"
+    assert codes(r"f($x, a) <-> left($x)  f_2(b, $y) <-> right($y)") == ""
+    assert advice(r"l($x) <-> out($x, a)  r($y) <-> out(b, $y)") == r"r($y) <-> out_2(b, $y)"
+    assert advice("a <-> b  a <-> b") == "a_2 <-> b_2"
+}
+
+test "gestures and evidence get advice in words" {
+    assert advice("a <-> a") == "deleting this rule. Nothing will change."
+    assert advice(r"send($m) <-> did($m, nil)").starts_with("carrying every did(...) across unchanged")
+}
+
+test "each offending rule is treated once" {
+    let found = therapy_for(r"f($x, $y) <-> a")
+    assert found.split("You wrote:").len() == 2
+    assert found.contains("f($$x, $$y) <-> a($$x, $$y)")
+}
+
+test "a sound program is reassured" {
+    let text = r"a($x) <-> b($x)"
+    let expected = r"therapy for t.oops
+
+Rules: 1. Not one of them forgets anything.
+
+shapes:
+  a(any)
+  b(any)
+beginnings:
+  t.oops:1:1  a($x)
+endings:
+  t.oops:1:1  b($x)
+"
+    assert reassure(source_of(text), accept(text)?) == expected
+    let cycle = "a <-> b  b <-> a"
+    assert reassure(source_of(cycle), accept(cycle)?).contains("There is no beginning")
+    let world = r"a($r) <-> outside($r, nil, ok)"
+    let found = reassure(source_of(world), accept(world)?)
+    assert found.contains("Rules: 1.") && found.contains("This program touches the world.")
+}
+
+test "a rehearsal always has somewhere to start" {
+    assert rehearsal_seed(accept("a <-> b  b <-> a")?) == .Some("a")
+    assert rehearsal_seed(accept(r"f($x) <-> g($x)  g($y) <-> h($y)")?) == .Some("f(gold)")
+    assert rehearsal_seed(accept(r"send($m) <-> outside($m, nil, ok)")?) == .Some("send(gold)")
+}

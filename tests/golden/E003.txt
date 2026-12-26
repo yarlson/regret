@@ -1,0 +1,8 @@
+error[E003] divided responsibility
+
+  $page appears 2 times on the right.
+
+  When these copies disagree, which one will you believe?
+  One of each, please.
+
+  at tests/golden/E003.oops:2:35

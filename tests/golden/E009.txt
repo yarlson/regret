@@ -1,0 +1,9 @@
+error[E009] tampered evidence
+
+  This rule creates did(...).
+
+  Only the world may say what happened.
+  Even REGRET cannot unsend an email to your ex.
+  Keep the evidence.
+
+  at tests/golden/E009.oops:2:1

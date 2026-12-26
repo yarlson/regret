@@ -1,0 +1,29 @@
+namespace regret
+
+priv fn shell_status(script: str) -> u8 needs { std.sys.Process } fails { DriveError } {
+    let argv: Vec<str> = ["/bin/sh", "-c", script.clone()]
+    run_inherited(argv)?
+}
+
+test "companion fixtures sit beside the program" {
+    assert companion("examples/heist.oops", "in") == "examples/heist.in"
+    assert companion("plain", "out") == "plain.out"
+}
+
+test "an inherited child's exit status is passed through" {
+    provide { std.sys.Host } {
+        assert shell_status("exit 0")? == 0
+        assert shell_status("exit 7")? == 7
+    }
+}
+
+test "a child killed by a signal is reported" {
+    provide { std.sys.Host } {
+        let status = try {
+            shell_status("kill -TERM $$$$")?
+        } catch {
+            DriveError { status, message: _ } => status,
+        }
+        assert status == 8
+    }
+}

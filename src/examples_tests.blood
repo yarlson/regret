@@ -1,0 +1,214 @@
+namespace regret
+
+// A reference evaluator for the showcases, independent of any backend. It runs
+// the rewriting semantics literally so the laws can be checked against it.
+
+/// Matches `pattern` against the ground term `term`, binding its variables.
+priv fn matches(program: Program, pattern: u32, term: u32, mut bound: Map<u32, u32>) -> bool {
+    match program.nodes[pattern].kind {
+        .Var(binding) => {
+            bound.insert(binding, term)
+            true
+        }
+        .Con(symbol) => {
+            let expected = program.args(pattern)
+            let actual = program.args(term)
+            if program.nodes[term].kind != .Con(symbol) || expected.len() != actual.len() {
+                return false
+            }
+            for i in 0..expected.len() {
+                if !matches(program, expected[i], actual[i], mut bound) {
+                    return false
+                }
+            }
+            true
+        }
+    }
+}
+
+priv fn instantiate(mut program: Program, template: u32, bound: Map<u32, u32>) -> u32 {
+    let node = program.nodes[template]
+    if node.kind is .Var(binding) {
+        return bound.lookup(binding) ?? template
+    }
+    let args: Vec<u32> = []
+    for arg in program.args(template) {
+        args.push(instantiate(mut program, arg, bound))
+    }
+    program.add_node(node.kind, args, node.span)
+}
+
+/// Every term one step from `term`: at most one, if the laws hold.
+priv fn successors(mut program: Program, term: u32, forward: bool) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0..program.rules.len() {
+        let rule = program.rules[i]
+        let from = if forward {
+            rule.lhs
+        } else {
+            rule.rhs
+        }
+        let into = if forward {
+            rule.rhs
+        } else {
+            rule.lhs
+        }
+        let bound: Map<u32, u32> = Map.new()
+        if matches(program, from, term, mut bound) {
+            out.push(instantiate(mut program, into, bound))
+        }
+    }
+    out
+}
+
+/// Runs to a normal form, returning the text of every term passed through; empty
+/// if a step is ambiguous or the run does not end.
+priv fn trace(mut program: Program, start: u32, forward: bool) -> Vec<str> {
+    let history: Vec<str> = [program.term_text(start)]
+    let term = start
+    while history.len() < 1000 {
+        let next = successors(mut program, term, forward)
+        if next.is_empty() {
+            return history
+        }
+        if next.len() > 1 {
+            break
+        }
+        term = next[0]
+        history.push(program.term_text(term))
+    }
+    []
+}
+
+priv fn showcase(name: str) -> VerifiedProgram needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Diagnostic, Rejected } {
+    accept(std.sys.Fs.read_text("examples/$name.oops")?)?
+}
+
+/// Runs `input` forward to its end and back again, requiring the backward run to
+/// retrace every term and stop exactly at `input`. Returns the ending and the
+/// number of steps.
+priv fn round_trip(name: str, input: str) -> (str, u64) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Diagnostic, Rejected } {
+    let verified = showcase(name)?
+    let start = parse_ground(source_of(input), mut verified.program)?
+    let there = trace(mut verified.program, start, true)
+    if there.is_empty() {
+        return ("did not end", 0)
+    }
+    let ending = there[there.len() - 1].clone()
+    let last = parse_ground(source_of(ending), mut verified.program)?
+    let back = trace(mut verified.program, last, false)
+    if back.len() != there.len() {
+        return ("came back by a different road", 0)
+    }
+    for i in 0..there.len() {
+        if there[i] != back[back.len() - 1 - i] {
+            return ("came back changed", 0)
+        }
+    }
+    (ending, there.len() - 1)
+}
+
+test "every showcase obeys the laws" {
+    provide { std.sys.Host } {
+        let names = ["hello", "bool", "heist", "shredder_good", "rle", "serialize", "migrate", "transfer", "breakup"]
+        for name in names {
+            assert showcase(name)?.program.rules.len() > 0
+        }
+    }
+}
+
+test "the bad shredder is refused" {
+    provide { std.sys.Host } {
+        let text = std.sys.Fs.read_text("examples/shredder_bad.oops")?
+        assert codes(text) == "E001"
+    }
+}
+
+test "hello says one thing and can unsay it" {
+    provide { std.sys.Host } {
+        let run = round_trip("hello", "silence")?
+        assert run.0 == "hello(world)" && run.1 == 1
+    }
+}
+
+test "bool negates both ways" {
+    provide { std.sys.Host } {
+        assert round_trip("bool", "not(true)")?.0 == "false"
+        assert round_trip("bool", "not(false)")?.0 == "true"
+    }
+}
+
+/// `item(loot0, item(loot1, ... empty))`, or the same in reverse order.
+priv fn pile(count: u64, reversed: bool) -> str {
+    let out = "empty"
+    for i in 0..count {
+        let index = if reversed {
+            i
+        } else {
+            count - 1 - i
+        }
+        out = "item(loot$index, $out)"
+    }
+    out
+}
+
+test "the heist returns everything, for vaults of 0 to 10 items" {
+    provide { std.sys.Host } {
+        for count in 0..=10 {
+            let run = round_trip("heist", "enter(${pile(count, false)})")?
+            assert run.0 == "flee(${pile(count, true)})"
+            assert run.1 == count + 2
+        }
+    }
+}
+
+test "run-length encoding decodes itself" {
+    provide { std.sys.Host } {
+        let run = round_trip("rle", "encode(a(a(a(b(b(end))))))")?
+        assert run.0 == "encoded(bs(more(one), as(more(more(one)), done)))"
+    }
+}
+
+test "a serialized tree comes back" {
+    provide { std.sys.Host } {
+        let run = round_trip("serialize", "save(node(leaf(1), node(leaf(2), leaf(3))))")?
+        assert run.0 == "saved(lit(3, lit(2, fork(lit(1, fork(eof))))))"
+    }
+}
+
+test "a migration rolls back" {
+    provide { std.sys.Host } {
+        let run = round_trip("migrate", "migrate(row(v1(1, ada, lovelace), row(v1(2, alan, turing), end)))")?
+        assert run.0 == "migrated(row(v2(1, name(lovelace, ada)), row(v2(2, name(turing, alan)), end)))"
+    }
+}
+
+test "a transfer commits or is declined, and either can be undone" {
+    provide { std.sys.Host } {
+        let paid = round_trip("transfer", "transfer(coin(coin(zero)), coin(coin(coin(zero))), zero)")?
+        assert paid.0 == "committed(coin(coin(zero)), coin(zero), coin(coin(zero)))"
+        let short = round_trip("transfer", "transfer(coin(coin(zero)), coin(zero), zero)")?
+        assert short.0 == "declined(coin(zero), coin(zero), coin(zero))"
+    }
+}
+
+test "a breakup keeps its evidence" {
+    provide { std.sys.Host } {
+        let run = round_trip("breakup", "draft(ex, \"i miss you\")")?
+        assert run.0 == "sent(did(email(ex, \"i miss you\"), nothing))"
+        assert run.1 == 3
+    }
+}
+
+test "synthesized defaults are inputs the program accepts" {
+    provide { std.sys.Host } {
+        for name in ["hello", "bool", "heist", "shredder_good", "rle", "serialize", "transfer"] {
+            let verified = showcase(name)?
+            let .Some(forward) = verified.default_fwd else {
+                assert false
+                return
+            }
+            assert round_trip(name, forward)?.1 > 0
+        }
+    }
+}

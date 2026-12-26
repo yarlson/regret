@@ -1,0 +1,385 @@
+namespace regret
+
+/// Which constructors each argument slot has been seen to hold. A slot's class
+/// is its union-find set; a class that names no constructor accepts anything.
+pub struct Shapes {
+    /// The first slot of each symbol's arguments, by symbol id - 1.
+    priv bases: Vec<u64>
+    priv parents: Vec<u64>
+    /// Sorted symbol ids seen in each class, kept at its root.
+    priv heads: Vec<Vec<u32>>
+    /// The smallest finite term height of each constructor, by symbol id - 1.
+    priv heights: Vec<Option<u64>>
+}
+
+priv fn class_of(shapes: Shapes, slot: u64) -> u64 {
+    let at = slot
+    while shapes.parents[at] != at {
+        at = shapes.parents[at]
+    }
+    at
+}
+
+priv fn join(mut shapes: Shapes, a: u64, b: u64) {
+    let x = class_of(shapes, a)
+    let y = class_of(shapes, b)
+    if x != y {
+        shapes.parents[y] = x
+    }
+}
+
+priv fn add_head(mut heads: Vec<u32>, symbol: u32) {
+    if !heads.contains(symbol) {
+        heads.push(symbol)
+    }
+}
+
+priv fn slot_of(shapes: Shapes, symbol: u32, arg: u64) -> u64 {
+    shapes.bases[symbol - 1] + arg
+}
+
+/// The smallest height of a term in `slot`: 0 if it accepts anything, `None` if
+/// every constructor seen there needs an infinite term.
+priv fn slot_height(shapes: Shapes, slot: u64) -> Option<u64> {
+    let root = class_of(shapes, slot)
+    if shapes.heads[root].is_empty() {
+        return .Some(0)
+    }
+    let best: Option<u64> = .None
+    for symbol in shapes.heads[root] {
+        if shapes.heights[symbol - 1] is .Some(height) && (best is .None || height < (best ?? 0)) {
+            best = .Some(height)
+        }
+    }
+    best
+}
+
+priv fn constructor_height(shapes: Shapes, symbol: u32, arity: u64) -> Option<u64> {
+    let tallest: u64 = 0
+    for arg in 0..arity {
+        let .Some(height) = slot_height(shapes, slot_of(shapes, symbol, arg)) else {
+            return .None
+        }
+        if height > tallest {
+            tallest = height
+        }
+    }
+    .Some(tallest + 1)
+}
+
+/// Least fixpoint of constructor heights.
+priv fn solve_heights(program: Program, mut shapes: Shapes) {
+    for symbol in program.symbols {
+        let start: Option<u64> = if symbol.arity == 0 {
+            .Some(0)
+        } else {
+            .None
+        }
+        shapes.heights.push(start)
+    }
+    let changed = true
+    while changed {
+        changed = false
+        for i in 0..program.symbols.len() {
+            let arity = program.symbols[i].arity
+            if arity == 0 {
+                continue
+            }
+            let .Some(height) = constructor_height(shapes, (i + 1).to_u32(), arity) else {
+                continue
+            }
+            if shapes.heights[i] is .None || height < (shapes.heights[i] ?? 0) {
+                shapes.heights[i] = .Some(height)
+                changed = true
+            }
+        }
+    }
+}
+
+/// Infers shapes for a program whose arities are already consistent.
+pub fn infer_shapes(program: Program) -> Shapes {
+    let shapes = Shapes { bases: [], parents: [], heads: [], heights: [] }
+    for symbol in program.symbols {
+        shapes.bases.push(shapes.parents.len())
+        for _ in 0..symbol.arity {
+            shapes.parents.push(shapes.parents.len())
+            shapes.heads.push([])
+        }
+    }
+    for rule in program.rules {
+        let variable_slots: Map<u32, u64> = Map.new()
+        for id in program.rule_terms(rule) {
+            if program.nodes[id].kind is .Con(symbol) {
+                let args = program.args(id)
+                for i in 0..args.len() {
+                    let slot = slot_of(shapes, symbol, i)
+                    match program.nodes[args[i]].kind {
+                        .Con(head) => {
+                            add_head(mut shapes.heads[slot], head)
+                        }
+                        .Var(binding) => {
+                            if variable_slots.lookup(binding) is .Some(other) {
+                                join(mut shapes, slot, other)
+                            } else {
+                                variable_slots.insert(binding, slot)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for slot in 0..shapes.parents.len() {
+        let root = class_of(shapes, slot)
+        shapes.parents[slot] = root
+        if root != slot {
+            let moved = std.mem.take(mut shapes.heads[slot])
+            for symbol in moved {
+                add_head(mut shapes.heads[root], symbol)
+            }
+        }
+    }
+    for heads in mut shapes.heads {
+        heads.sort()
+    }
+    solve_heights(program, mut shapes)
+    shapes
+}
+
+/// Whether a term built by `made` could match `pattern`.
+priv fn meets(program: Program, pattern: u32, made: u32) -> bool {
+    unify(program, Ref.plain(pattern), Ref.fresh(made)).is_some()
+}
+
+/// Rules whose left side no rule can produce: where a run may begin.
+pub fn start_rules(program: Program) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..program.rules.len() {
+        let pattern = program.rules[i].lhs
+        if !program.rules.any({ rule => meets(program, pattern, rule.rhs) }) {
+            out.push(i)
+        }
+    }
+    out
+}
+
+/// Rules whose right side no rule can consume: where a run may end.
+pub fn end_rules(program: Program) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..program.rules.len() {
+        let pattern = program.rules[i].rhs
+        if !program.rules.any({ rule => meets(program, pattern, rule.lhs) }) {
+            out.push(i)
+        }
+    }
+    out
+}
+
+/// How many recursive levels a synthesized argument may grow.
+const SYNTHESIS_DEPTH: u64 = 3
+
+/// The most constructors a synthesized term may contain.
+const SYNTHESIS_BUDGET: u64 = 4096
+
+priv struct Synthesis {
+    atoms: u64
+    size: u64
+    out: str
+}
+
+/// The next friendly atom that the program does not already use.
+priv fn next_atom(program: Program, mut synthesis: Synthesis) -> str {
+    loop {
+        synthesis.atoms += 1
+        let name = match synthesis.atoms {
+            1 => "gold",
+            2 => "cash",
+            3 => "diamonds",
+            n => "item$n",
+        }
+        if program.symbol_id(name).is_none() {
+            return name
+        }
+    }
+}
+
+/// The constructor to build in `slot`, or `None` if only an atom will do.
+priv fn choose_head(shapes: Shapes, slot: u64, depth: u64) -> Option<u32> {
+    let root = class_of(shapes, slot)
+    let lowest: Option<u32> = .None
+    let lowest_height: u64 = 0
+    for symbol in shapes.heads[root] {
+        let .Some(height) = shapes.heights[symbol - 1] else {
+            continue
+        }
+        if depth > 0 && height > 0 {
+            return .Some(symbol)
+        }
+        if lowest is .None || height < lowest_height {
+            lowest = .Some(symbol)
+            lowest_height = height
+        }
+    }
+    lowest
+}
+
+/// Fills `slot` with a term; false if it would outgrow the budget.
+priv fn fill_slot(program: Program, shapes: Shapes, slot: u64, depth: u64, mut synthesis: Synthesis) -> bool {
+    synthesis.size += 1
+    if synthesis.size > SYNTHESIS_BUDGET {
+        return false
+    }
+    let .Some(symbol) = choose_head(shapes, slot, depth) else {
+        let atom = next_atom(program, mut synthesis)
+        synthesis.out.push(atom)
+        return true
+    }
+    push_name(mut synthesis.out, program.symbols[symbol - 1].name)
+    let arity = program.symbols[symbol - 1].arity
+    if arity == 0 {
+        return true
+    }
+    let deeper: u64 = if depth > 0 {
+        depth - 1
+    } else {
+        0
+    }
+    synthesis.out.push("(")
+    for arg in 0..arity {
+        if arg > 0 {
+            synthesis.out.push(", ")
+        }
+        if !fill_slot(program, shapes, slot_of(shapes, symbol, arg), deeper, mut synthesis) {
+            return false
+        }
+    }
+    synthesis.out.push(")")
+    true
+}
+
+/// Writes `pattern`, filling each variable from the shape of where it stands.
+priv fn fill_pattern(program: Program, shapes: Shapes, pattern: u32, mut synthesis: Synthesis) -> bool {
+    let .Con(symbol) = program.nodes[pattern].kind else {
+        return false
+    }
+    synthesis.size += 1
+    push_name(mut synthesis.out, program.symbols[symbol - 1].name)
+    let args = program.args(pattern)
+    if args.is_empty() {
+        return true
+    }
+    synthesis.out.push("(")
+    for i in 0..args.len() {
+        if i > 0 {
+            synthesis.out.push(", ")
+        }
+        let filled = match program.nodes[args[i]].kind {
+            .Var(_) => fill_slot(program, shapes, slot_of(shapes, symbol, i), SYNTHESIS_DEPTH, mut synthesis),
+            .Con(_) => fill_pattern(program, shapes, args[i], mut synthesis),
+        }
+        if !filled {
+            return false
+        }
+    }
+    synthesis.out.push(")")
+    true
+}
+
+/// A ground term matching `pattern`, or `None` if it would be absurdly large.
+pub fn synthesize(program: Program, shapes: Shapes, pattern: u32) -> Option<str> {
+    let synthesis = Synthesis { atoms: 0, size: 0, out: "" }
+    if fill_pattern(program, shapes, pattern, mut synthesis) {
+        .Some(synthesis.out.clone())
+    } else {
+        .None
+    }
+}
+
+priv fn push_slot(program: Program, shapes: Shapes, slot: u64, mut out: str) {
+    let root = class_of(shapes, slot)
+    if shapes.heads[root].is_empty() {
+        out.push("any")
+        return
+    }
+    for i in 0..shapes.heads[root].len() {
+        if i > 0 {
+            out.push(" | ")
+        }
+        let symbol = shapes.heads[root][i]
+        push_name(mut out, program.symbols[symbol - 1].name)
+        let arity = program.symbols[symbol - 1].arity
+        if arity > 0 {
+            out.push("/$arity")
+        }
+    }
+    if slot_height(shapes, slot) is .None {
+        out.push(" (never ends; any)")
+    }
+}
+
+priv fn push_patterns(src: Source, program: Program, rules: Vec<u64>, forward: bool, mut out: str) {
+    if rules.is_empty() {
+        out.push("  (none)\n")
+    }
+    for index in rules {
+        let rule = program.rules[index]
+        let pattern = if forward {
+            rule.lhs
+        } else {
+            rule.rhs
+        }
+        out.push("  ${src.locate(rule.span)}  ${program.term_text(pattern)}\n")
+    }
+}
+
+priv fn push_default(verified: VerifiedProgram, term: Option<str>, mut out: str) {
+    if term is .Some(text) {
+        out.push(text)
+    } else if has_world(verified.program) {
+        out.push("none (a program that touches the world has no default)")
+    } else {
+        out.push("none (use --input)")
+    }
+    out.push("\n")
+}
+
+/// What each constructor's arguments have been seen to hold.
+pub fn push_shapes(verified: VerifiedProgram, mut out: str) {
+    out.push("shapes:\n")
+    let shown = false
+    for i in 0..verified.program.symbols.len() {
+        let arity = verified.program.symbols[i].arity
+        if arity == 0 {
+            continue
+        }
+        shown = true
+        out.push("  ")
+        push_name(mut out, verified.program.symbols[i].name)
+        out.push("(")
+        for arg in 0..arity {
+            if arg > 0 {
+                out.push(", ")
+            }
+            push_slot(verified.program, verified.shapes, slot_of(verified.shapes, (i + 1).to_u32(), arg), mut out)
+        }
+        out.push(")\n")
+    }
+    if !shown {
+        out.push("  (no constructor takes arguments)\n")
+    }
+}
+
+/// The `check --shapes` report.
+pub fn format_shapes(src: Source, verified: VerifiedProgram) -> str {
+    let out = ""
+    push_shapes(verified, mut out)
+    out.push("beginnings:\n")
+    push_patterns(src, verified.program, verified.starts, true, mut out)
+    out.push("endings:\n")
+    push_patterns(src, verified.program, verified.ends, false, mut out)
+    out.push("default forward:  ")
+    push_default(verified, verified.default_fwd, mut out)
+    out.push("default backward: ")
+    push_default(verified, verified.default_bwd, mut out)
+    out
+}

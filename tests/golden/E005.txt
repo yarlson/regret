@@ -1,0 +1,8 @@
+error[E005] inconsistent identity
+
+  text previously had 1 argument (at tests/golden/E005.oops:2:1).
+  Here it has 2.
+
+  People change. Constructor arities do not.
+
+  at tests/golden/E005.oops:3:13

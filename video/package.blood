@@ -1,0 +1,6 @@
+// Not part of `regret`. This manifest stops the parent package (Blood 0.0.19) from
+// loading film/*.blood, which only build inside a bloodshot checkout: see build.sh.
+Package {
+    name: "regret_video"
+    version: "0.1.0"
+}

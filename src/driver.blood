@@ -1,0 +1,313 @@
+namespace regret
+
+// Turns a verified program into a native binary with the LLVM 23 tools, and runs
+// it on this process's own streams.
+
+pub const EXIT_BACKEND: u8 = 6
+const EXIT_BAD_FIXTURE: u8 = 3
+const EXIT_ABNORMAL: u8 = 8
+
+/// Used when clang will not say what it targets.
+const FALLBACK_TRIPLE: str = "arm64-apple-darwin"
+
+/// How long one toolchain step may run.
+const TOOL_BUDGET_NS: u64 = 300_000_000_000
+
+const RUNTIME_LIBRARY: str = "libregret_rt.a"
+
+@derive(Copy, Eq)
+pub enum OptLevel {
+    O0,
+    O2,
+}
+
+/// Why no program was built or run, and the status to exit with.
+pub struct DriveError {
+    pub status: u8
+    pub message: str
+}
+
+priv fn broken(message: str) -> DriveError {
+    DriveError { status: EXIT_BACKEND, message: "regret: $message\n" }
+}
+
+/// `path` without its `.oops`, then `.extension`.
+pub fn companion(path: str, extension: str) -> str {
+    let stem: view str = if path.ends_with(".oops") {
+        path[0..path.len() - 5]
+    } else {
+        path[0..]
+    }
+    "$stem.$extension"
+}
+
+/// The text of the fixture beside `path`, if there is one.
+priv fn read_fixture(path: str) -> Option<str> needs { std.sys.Fs } fails { DriveError } {
+    try {
+        if !std.sys.Fs.exists(path)? {
+            .None
+        } else {
+            let text = std.sys.Fs.read_text(path)?
+            for i in 0..text.len() {
+                if text.byte(i) == 0 {
+                    fail DriveError { status: EXIT_BAD_FIXTURE, message: "regret: $path contains NUL.\n" }
+                }
+            }
+            .Some(text)
+        }
+    } catch {
+        std.sys.IoError { .. } => {
+            fail DriveError { status: EXIT_BAD_FIXTURE, message: "regret: cannot read $path\n" }
+        }
+        std.Malformed { .. } => {
+            fail DriveError { status: EXIT_BAD_FIXTURE, message: "regret: $path is not UTF-8 text.\n" }
+        }
+        DriveError { status, message } => {
+            fail DriveError { status, message: message.clone() }
+        }
+    }
+}
+
+priv fn succeeded(status: std.sys.Exit) -> bool {
+    match status {
+        .Code { code } => code == 0,
+        .Signal { .. } => false,
+        .Unknown => false,
+    }
+}
+
+/// Runs one toolchain command with its output captured.
+priv fn tool(argv: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { DriveError } {
+    let command = std.sys.command(argv[0])
+    for i in 1..argv.len() {
+        std.sys.arg(mut command, argv[i])
+    }
+    std.sys.timeout(mut command, TOOL_BUDGET_NS)
+    let output = try {
+        std.sys.Process.run_status(command)?
+    } catch {
+        std.sys.IoError { .. } => {
+            fail broken("cannot run `${argv[0]}`. REGRET needs the LLVM 23 tools on PATH.")
+        }
+    }
+    if !succeeded(output.status) {
+        fail broken("`${argv[0]}` failed:\n${output.stderr}")
+    }
+    output
+}
+
+/// The triple clang targets on this machine.
+pub fn host_triple() -> str needs { std.sys.Process } {
+    let argv: Vec<str> = ["clang", "-print-target-triple"]
+    try {
+        let output = tool(argv)?
+        let triple = output.stdout.trim()
+        if triple.is_empty() {
+            FALLBACK_TRIPLE.clone()
+        } else {
+            triple
+        }
+    } catch {
+        DriveError { .. } => FALLBACK_TRIPLE.clone(),
+    }
+}
+
+/// Where the runtime library may be: `$REGRET_HOME`, beside this executable,
+/// then `./build`.
+priv fn runtime_candidates() -> Vec<str> needs { std.sys.Env, std.sys.Process } {
+    let out: Vec<str> = []
+    if std.sys.Env.var("REGRET_HOME") is .Some(home) && !home.is_empty() {
+        out.push("$home/build/$RUNTIME_LIBRARY")
+        out.push("$home/lib/$RUNTIME_LIBRARY")
+        out.push("$home/$RUNTIME_LIBRARY")
+    }
+    // Without a path to this executable the other places are still searched.
+    let itself = try std.sys.Process.self_path()
+    if itself.ok() is .Some(executable) && std.path.parent_view(executable) is .Some(beside) && !beside.is_empty() {
+        out.push("$beside/$RUNTIME_LIBRARY")
+        out.push("$beside/build/$RUNTIME_LIBRARY")
+        out.push("$beside/../lib/$RUNTIME_LIBRARY")
+    }
+    out.push("./build/$RUNTIME_LIBRARY")
+    out
+}
+
+pub fn find_runtime() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { DriveError } {
+    for candidate in runtime_candidates() {
+        let found = try {
+            std.sys.Fs.exists(candidate)?
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if found {
+            return candidate.clone()
+        }
+    }
+    fail broken("cannot find $RUNTIME_LIBRARY. Run `make runtime`, or set REGRET_HOME.")
+}
+
+/// Which defaults a module will be asked for, and so which fixtures to read.
+@derive(Copy, Eq)
+pub enum Defaults {
+    /// The starting term is on the command line: no fixture is read.
+    Unused,
+    Forward,
+    Backward,
+    /// The program may be run either way.
+    Both,
+}
+
+/// The module for `verified`, with the fixtures beside `path` as its defaults.
+/// A fixture that `defaults` has no use for is not read, however malformed.
+pub fn lower(verified: VerifiedProgram, path: str, defaults: Defaults) -> str needs { std.sys.Fs, std.sys.Process } fails { DriveError } {
+    let backward: Option<str> = .None
+    if defaults == .Backward || defaults == .Both {
+        backward = read_fixture(companion(path, "out"))?
+    }
+    // Without an `.out`, going backward starts where the `.in` leads.
+    let forward: Option<str> = .None
+    if defaults == .Forward || defaults == .Both || (defaults == .Backward && backward.is_none()) {
+        forward = read_fixture(companion(path, "in"))?
+    }
+    // A lone rule's right side is not where a companion beginning leads, so the
+    // runtime is left to find that ending itself.
+    if backward.is_none() && forward.is_none() {
+        backward = embedded_default_bwd(verified)
+    }
+    if forward.is_none() {
+        if verified.default_fwd is .Some(term) {
+            forward = .Some(term.clone())
+        }
+    }
+    emit_llvm(verified, host_triple(), forward, backward)
+}
+
+/// A private directory for one compilation.
+priv fn make_scratch() -> str needs { std.sys.Env, std.sys.Fs } fails { DriveError } {
+    let base = std.sys.temp_dir()
+    let parent: view str = if base.ends_with("/") {
+        base[0..base.len() - 1]
+    } else {
+        base[0..]
+    }
+    for _ in 0..16 {
+        let seed = std.sys.Fs.temp_seed("regret")
+        let path = "$parent/regret-${seed.0}-${seed.1}"
+        let made = try {
+            std.sys.Fs.create_dir_mode(path, 448)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if made {
+            return path
+        }
+    }
+    fail broken("cannot create a temporary directory in $parent")
+}
+
+/// A scratch directory left behind is worth a warning, not a failed run.
+priv fn discard(directory: str) needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        std.sys.Fs.remove_tree(directory)?
+    } catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("regret: could not remove $directory"),
+    }
+}
+
+/// Where one compilation works, what it links, and what it produces.
+priv struct Workshop {
+    scratch: str
+    runtime: str
+    output: str
+}
+
+/// `prog.ll` -> bitcode -> verified (and optimised) -> object -> binary.
+priv fn assemble(ir: str, shop: Workshop, level: OptLevel) needs { std.sys.Fs, std.sys.Process } fails { DriveError } {
+    let scratch: view str = shop.scratch
+    let source = "$scratch/prog.ll"
+    let bitcode = "$scratch/prog.bc"
+    let checked = "$scratch/opt.bc"
+    let object = "$scratch/prog.o"
+    try {
+        std.sys.write_text(source, ir)?
+    } catch {
+        std.sys.IoError { .. } => {
+            fail broken("cannot write $source")
+        }
+    }
+    let passes = if level == .O0 {
+        "-passes=verify"
+    } else {
+        "-passes=default<O2>,verify"
+    }
+    let optimise = if level == .O0 {
+        "-O0"
+    } else {
+        "-O2"
+    }
+    let assembling: Vec<str> = ["llvm-as", source.clone(), "-o", bitcode.clone()]
+    let _ = tool(assembling)?
+    let verifying: Vec<str> = ["opt", passes.clone(), bitcode.clone(), "-o", checked.clone()]
+    let _ = tool(verifying)?
+    let generating: Vec<str> = ["llc", optimise.clone(), "-relocation-model=pic", "-filetype=obj", checked.clone(), "-o", object.clone()]
+    let _ = tool(generating)?
+    let linking: Vec<str> = ["clang", optimise.clone(), object.clone(), shop.runtime.clone(), "-o", shop.output.clone()]
+    let _ = tool(linking)?
+}
+
+/// Compiles `ir` into the executable `output`.
+pub fn build_binary(ir: str, output: str, level: OptLevel) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { DriveError } {
+    let runtime = find_runtime()?
+    let scratch = make_scratch()?
+    defer {
+        discard(scratch)
+    }
+    let shop = Workshop { scratch: scratch.clone(), runtime, output: output.clone() }
+    assemble(ir, shop, level)?
+}
+
+/// Runs `argv` on this process's stdin, stdout and stderr, so pipes and the
+/// debugger's prompt reach the program directly. Returns its exit status.
+pub fn run_inherited(argv: Vec<str>) -> u8 needs { std.sys.Process } fails { DriveError } {
+    let words: Vec<std.bytes.Bytes> = []
+    for arg in argv {
+        let word = std.bytes.Bytes.new()
+        word.push_str(arg)
+        words.push(move word)
+    }
+    let options = std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true }
+    let status = try {
+        std.sys.run_raw_inherit(std.sys.RawCommand.new(move words), options)?
+    } catch {
+        std.sys.IoError { .. } => {
+            fail broken("cannot run the compiled program.")
+        }
+    }
+    match status {
+        .Code { code } => code,
+        .Signal { number } => {
+            fail DriveError { status: EXIT_ABNORMAL, message: "regret: the program was stopped by signal $number.\n" }
+        }
+        .Unknown => {
+            fail DriveError { status: EXIT_ABNORMAL, message: "regret: the program ended abnormally.\n" }
+        }
+    }
+}
+
+/// Compiles `ir` to a temporary binary and runs it with `args`.
+pub fn compile_and_run(ir: str, level: OptLevel, args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { DriveError } {
+    let runtime = find_runtime()?
+    let scratch = make_scratch()?
+    defer {
+        discard(scratch)
+    }
+    let binary = "$scratch/prog"
+    let shop = Workshop { scratch: scratch.clone(), runtime, output: binary.clone() }
+    assemble(ir, shop, level)?
+    let argv: Vec<str> = [binary]
+    for arg in args {
+        argv.push(arg.clone())
+    }
+    run_inherited(argv)?
+}

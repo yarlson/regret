@@ -1,0 +1,150 @@
+namespace regret
+
+@derive(Copy, Eq)
+pub enum Code {
+    E001,
+    E002,
+    E003,
+    E004,
+    E005,
+    E006,
+    E007,
+    E008,
+    E009,
+    E010,
+}
+
+pub fn Code.label(code: Code) -> str {
+    match code {
+        .E001 => "E001",
+        .E002 => "E002",
+        .E003 => "E003",
+        .E004 => "E004",
+        .E005 => "E005",
+        .E006 => "E006",
+        .E007 => "E007",
+        .E008 => "E008",
+        .E009 => "E009",
+        .E010 => "E010",
+    }
+}
+
+pub fn Code.title(code: Code) -> str {
+    match code {
+        .E001 => "irreversible decision",
+        .E002 => "unearned arrival",
+        .E003 => "divided responsibility",
+        .E004 => "insufficient evidence",
+        .E005 => "inconsistent identity",
+        .E006 => "conflicted future",
+        .E007 => "disputed past",
+        .E008 => "empty gesture",
+        .E009 => "tampered evidence",
+        .E010 => "incoherent statement",
+    }
+}
+
+/// One refusal. Every word REGRET says about a program is written in this file.
+pub struct Diagnostic {
+    pub code: Code
+    pub body: str
+    /// `FILE:LINE:COL`.
+    pub at: str
+    /// Index of the rule to blame, when there is one.
+    pub rule: Option<u64>
+}
+
+/// The diagnostic as printed, ending in a newline.
+pub fn Diagnostic.render(d: Diagnostic) -> str {
+    let out = "error[${d.code.label()}] ${d.code.title()}\n\n"
+    for line in d.body.split("\n") {
+        if !line.is_empty() {
+            out.push("  ")
+            out.push(line)
+        }
+        out.push("\n")
+    }
+    out.push("\n  at ${d.at}\n")
+    out
+}
+
+/// Every diagnostic in order, separated by blank lines.
+pub fn render_all(diagnostics: Vec<Diagnostic>) -> str {
+    let out = ""
+    for i in 0..diagnostics.len() {
+        if i > 0 {
+            out.push("\n")
+        }
+        out.push(diagnostics[i].render())
+    }
+    out
+}
+
+pub fn Diagnostic.disappeared(variable: str, move at: str, rule: u64) -> Diagnostic {
+    let body = "$$$variable has disappeared.\n\nWhere exactly do you expect me to\nget it from when we go backwards?\n\nThink about what you've done."
+    Diagnostic { code: .E001, body, at, rule: .Some(rule) }
+}
+
+pub fn Diagnostic.unearned(variable: str, move at: str, rule: u64) -> Diagnostic {
+    let body = "$$$variable came from nowhere.\n\nNothing on the left explains it.\nGoing backwards, I would have to destroy it.\n\nWho gave you this?"
+    Diagnostic { code: .E002, body, at, rule: .Some(rule) }
+}
+
+pub fn Diagnostic.divided(variable: str, times: u64, side: str, move at: str, rule: u64) -> Diagnostic {
+    let body = "$$$variable appears $times times on the $side.\n\nWhen these copies disagree, which one will you believe?\nOne of each, please."
+    Diagnostic { code: .E003, body, at, rule: .Some(rule) }
+}
+
+pub fn Diagnostic.bare_side(side: str, variable: str, move at: str, rule: u64) -> Diagnostic {
+    let body = "The $side side is only $$$variable.\n\nA rule that applies to everything has not considered anything.\nGive it a name."
+    Diagnostic { code: .E004, body, at, rule: .Some(rule) }
+}
+
+priv fn arguments(count: u64) -> str {
+    if count == 1 {
+        "1 argument"
+    } else {
+        "$count arguments"
+    }
+}
+
+pub fn Diagnostic.identity(name: str, declared: u64, declared_at: str, found: u64, move at: str, rule: Option<u64>) -> Diagnostic {
+    let body = "$name previously had ${arguments(declared)} (at $declared_at).\nHere it has $found.\n\nPeople change. Constructor arities do not."
+    Diagnostic { code: .E005, body, at, rule }
+}
+
+/// One of the two readings of an ambiguous term, and the rule that gives it.
+pub struct Reading {
+    pub term: str
+    pub at: str
+}
+
+pub fn Diagnostic.conflicted_future(witness: str, first: Reading, second: Reading, move at: str, rule: u64) -> Diagnostic {
+    let body = "$witness\n\ncould become ${first.term} (${first.at})\nor ${second.term} (${second.at})\n\nI will not choose your life for you."
+    Diagnostic { code: .E006, body, at, rule: .Some(rule) }
+}
+
+pub fn Diagnostic.disputed_past(witness: str, first: Reading, second: Reading, move at: str, rule: u64) -> Diagnostic {
+    let body = "$witness\n\nmay have been ${first.term} (${first.at})\nor ${second.term} (${second.at})\n\nIf two pasts explain the present,\nneither can be returned to."
+    Diagnostic { code: .E007, body, at, rule: .Some(rule) }
+}
+
+pub fn Diagnostic.empty_gesture(move at: str, rule: u64) -> Diagnostic {
+    let body = "Both sides of this rule are the same.\n\nYou have described staying put and called it change."
+    Diagnostic { code: .E008, body, at, rule: .Some(rule) }
+}
+
+/// `verb` is what the rule does to the evidence: creates, destroys or alters.
+pub fn Diagnostic.tampered(verb: str, move at: str, rule: u64) -> Diagnostic {
+    let body = "This rule $verb did(...).\n\nOnly the world may say what happened.\nEven REGRET cannot unsend an email to your ex.\nKeep the evidence."
+    Diagnostic { code: .E009, body, at, rule: .Some(rule) }
+}
+
+/// A lexical, syntactic or limit error. An empty `hint` is left out.
+pub fn Diagnostic.incoherent(message: str, hint: str, move at: str) -> Diagnostic {
+    let body = message.clone()
+    if !hint.is_empty() {
+        body.push("\n\nhint: $hint")
+    }
+    Diagnostic { code: .E010, body, at, rule: .None }
+}

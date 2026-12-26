@@ -1,0 +1,127 @@
+namespace regret
+
+/// Every rule of `text` as the canonical printer writes it.
+priv fn printed(text: str) -> str fails { Diagnostic } {
+    let program = parse_program(source_of(text))?
+    let out = ""
+    for rule in program.rules {
+        out.push(program.rule_text(rule))
+        out.push("\n")
+    }
+    out
+}
+
+test "canonical printing round-trips" {
+    let written = r#"  f(  $x ,g("a b",  "q\"\\\n\t"), "plain" )<->f($x,"_","$y")  # done
+    silence<->hello(world)"#
+    let canonical = r#"f($x, g("a b", "q\"\\\n\t"), plain) <-> f($x, "_", "$y")
+silence <-> hello(world)
+"#
+    assert printed(written)? == canonical
+    assert printed(canonical)? == canonical
+}
+
+test "a quoted name and a bare name are one constructor" {
+    let program = parse_program(source_of(r#""abc" <-> abc"#))?
+    assert program.symbols.len() == 1
+}
+
+test "variables are scoped to their rule" {
+    let program = parse_program(source_of(r"f($x) <-> g($x)  h($x) <-> i($x)"))?
+    assert program.bindings.len() == 2
+}
+
+test "an empty argument list is incoherent" {
+    assert report("f() <-> a").contains("`f()` has an empty argument list. With nothing to say, write `f`.")
+}
+
+test "a trailing comma is incoherent" {
+    assert report("f(a,) <-> a").contains("`f(...)` ends with a comma.")
+}
+
+test "only bare names take arguments" {
+    assert report(r#""f"(a) <-> b"#).contains("A quoted name is only a name")
+    assert report(r"$f(a) <-> b").contains("A variable stands for a whole term")
+}
+
+test "an empty file says nothing" {
+    let expected = r"error[E010] incoherent statement
+
+  There are no rules here. A program that says nothing cannot be undone.
+
+  at t.oops:1:1
+"
+    assert report("") == expected
+    assert codes("# just a comment\n") == "E010"
+}
+
+test "broken rules say what was expected" {
+    assert report("a b").contains("Expected `<->` after the left side, but found `b`.")
+    assert report("a <->").contains("Expected a term, but found the end of the input.")
+    assert report("f(a b) <-> c").contains("Expected `,` or `)`, but found `b`.")
+    assert report("f(a <-> c").contains("Expected `,` or `)`, but found `<->`.")
+    assert report("<-> c").contains("Expected a term, but found `<->`.")
+    assert report("a <-> b )").contains("Expected a term, but found `)`.")
+}
+
+/// `f(f(...f(a)...))` with `depth` pairs of parentheses.
+priv fn nested(depth: u64) -> str {
+    let out = ""
+    for _ in 0..depth {
+        out.push("f(")
+    }
+    out.push("a")
+    for _ in 0..depth {
+        out.push(")")
+    }
+    out
+}
+
+test "nesting stops at 256" {
+    assert codes("${nested(256)} <-> b") == ""
+    assert report("${nested(257)} <-> b").contains("Terms nest at most 256 parentheses deep.")
+}
+
+/// `f(a, a, ...)` with `count` arguments.
+priv fn wide(count: u64) -> str {
+    let out = "f(a"
+    for _ in 1..count {
+        out.push(", a")
+    }
+    out.push(")")
+    out
+}
+
+test "arity stops at 255" {
+    assert codes("${wide(255)} <-> b") == ""
+    assert report("${wide(256)} <-> b").contains("A constructor takes at most 255 arguments.")
+}
+
+/// Why `term` is not an input to the program `p(a) <-> q`.
+priv fn refused_input(term: str) -> str {
+    try {
+        let program = parse_program(source_of("p(a) <-> q"))?
+        let _ = parse_ground(source_of(term), mut program)?
+        ""
+    } catch {
+        Diagnostic { code, body, at: _, rule: _ } => "${code.label()} $body",
+    }
+}
+
+test "a ground term may introduce inert names" {
+    let program = parse_program(source_of("p(a) <-> q"))?
+    let root = parse_ground(source_of("p(new(\"two words\", 2))"), mut program)?
+    assert program.term_text(root) == "p(new(\"two words\", 2))"
+}
+
+test "a ground term has no variables and nothing after it" {
+    assert refused_input(r"p($x)").contains("E010 An input term states facts")
+    assert refused_input("q q").contains("Expected one term, but it is followed by `q`.")
+    assert refused_input("q <-> q").contains("followed by `<->`")
+    assert refused_input("").contains("Expected a term")
+}
+
+test "a ground term keeps the program's arities" {
+    assert refused_input("p(a, a)").starts_with("E005 p previously had 1 argument (at t.oops:1:1).")
+    assert refused_input("r(x(a), x)").starts_with("E005 x previously had 1 argument")
+}

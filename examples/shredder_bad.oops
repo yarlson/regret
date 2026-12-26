@@ -1,0 +1,2 @@
+# Refused: the document cannot be brought back.
+shred($document) <-> confetti

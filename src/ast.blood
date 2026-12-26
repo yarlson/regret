@@ -1,0 +1,236 @@
+namespace regret
+
+/// `Var` holds a binding id (an index into `bindings`), `Con` a 1-based symbol id.
+@derive(Copy, Eq)
+pub enum NodeKind {
+    Var(u32),
+    Con(u32),
+}
+
+/// One term. Its arguments are `kids[first_kid..first_kid + arity]`.
+@derive(Copy)
+pub struct Node {
+    pub kind: NodeKind
+    pub first_kid: u32
+    pub arity: u64
+    pub span: Span
+}
+
+/// A constructor name with the arity and place it was first given.
+pub struct Symbol {
+    pub name: str
+    pub arity: u64
+    pub span: Span
+}
+
+/// A variable scoped to one rule.
+pub struct Binding {
+    pub name: str
+}
+
+/// An ordinary rewrite.
+pub const PURE_EFFECT: u32 = 0
+
+/// A rule the host supplies and performs outside the program.
+pub const WORLD_EFFECT: u32 = 1
+
+@derive(Copy)
+pub struct Rule {
+    pub lhs: u32
+    pub rhs: u32
+    pub span: Span
+    pub effect_kind: u32
+}
+
+pub fn Rule.is_world(rule: Rule) -> bool {
+    rule.effect_kind == WORLD_EFFECT
+}
+
+/// A variable's occurrences on each side of a rule, as node ids.
+pub struct Occurrences {
+    pub binding: u32
+    pub left: Vec<u32>
+    pub right: Vec<u32>
+}
+
+/// Rules and their terms, stored in arenas and addressed by index.
+pub struct Program {
+    pub nodes: Vec<Node>
+    pub kids: Vec<u32>
+    /// Symbol id `n` is `symbols[n - 1]`.
+    pub symbols: Vec<Symbol>
+    priv symbol_ids: Map<str, u32>
+    pub bindings: Vec<Binding>
+    pub rules: Vec<Rule>
+}
+
+pub fn Program.new() -> Program {
+    Program { nodes: [], kids: [], symbols: [], symbol_ids: Map.new(), bindings: [], rules: [] }
+}
+
+pub fn Program.add_node(mut p: Program, kind: NodeKind, args: Vec<u32>, span: Span) -> u32 {
+    let first_kid = p.kids.len().to_u32()
+    for arg in args {
+        p.kids.push(arg)
+    }
+    let id = p.nodes.len().to_u32()
+    p.nodes.push(Node { kind, first_kid, arity: args.len(), span })
+    id
+}
+
+pub fn Program.add_binding(mut p: Program, name: str) -> u32 {
+    let id = p.bindings.len().to_u32()
+    p.bindings.push(Binding { name: name.clone() })
+    id
+}
+
+pub fn Program.args(p: Program, id: u32) -> Vec<u32> {
+    let node = p.nodes[id]
+    let out: Vec<u32> = []
+    for i in 0..node.arity {
+        out.push(p.kids[node.first_kid.to_u64() + i])
+    }
+    out
+}
+
+pub fn Program.symbol_id(p: Program, name: str) -> Option<u32> {
+    p.symbol_ids.lookup(name)
+}
+
+/// The id of `name`, declaring it with `arity` at `span` if it is new.
+pub fn Program.intern(mut p: Program, name: str, arity: u64, span: Span) -> u32 {
+    if p.symbol_id(name) is .Some(id) {
+        return id
+    }
+    p.symbols.push(Symbol { name: name.clone(), arity, span })
+    let id = p.symbols.len().to_u32()
+    p.symbol_ids.insert(name.clone(), id)
+    id
+}
+
+/// Like `intern`, but `arity` and `span` override an earlier declaration.
+pub fn Program.declare(mut p: Program, name: str, arity: u64, span: Span) -> u32 {
+    let id = p.intern(name, arity, span)
+    p.symbols[id - 1].arity = arity
+    p.symbols[id - 1].span = span
+    id
+}
+
+priv fn collect(p: Program, id: u32, mut out: Vec<u32>) {
+    out.push(id)
+    for arg in p.args(id) {
+        collect(p, arg, mut out)
+    }
+}
+
+/// `root` and every term inside it, outermost and leftmost first.
+pub fn Program.subterms(p: Program, root: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    collect(p, root, mut out)
+    out
+}
+
+/// Every term of a rule, left side first.
+pub fn Program.rule_terms(p: Program, rule: Rule) -> Vec<u32> {
+    let out = p.subterms(rule.lhs)
+    collect(p, rule.rhs, mut out)
+    out
+}
+
+/// The rule's variables in order of first appearance.
+pub fn Program.occurrences(p: Program, rule: Rule) -> Vec<Occurrences> {
+    let out: Vec<Occurrences> = []
+    let seen: Map<u32, u64> = Map.new()
+    let sides: [u32; 2] = [rule.lhs, rule.rhs]
+    for side in 0u64..2u64 {
+        for id in p.subterms(sides[side]) {
+            if p.nodes[id].kind is .Var(binding) {
+                if !seen.contains(binding) {
+                    seen.insert(binding, out.len())
+                    out.push(Occurrences { binding, left: [], right: [] })
+                }
+                let slot = seen.lookup(binding) ?? 0
+                if side == 0 {
+                    out[slot].left.push(id)
+                } else {
+                    out[slot].right.push(id)
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Appends a constructor name as REGRET source writes it: bare if it can be.
+pub fn push_name(mut out: str, name: str) {
+    if is_bare_name(name) {
+        out.push(name)
+        return
+    }
+    out.push("\"")
+    let chunk: u64 = 0
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b == '"' || b == '\\' || b == '\n' || b == '\t' {
+            out.push(name[chunk..i])
+            if b == '"' {
+                out.push("\\\"")
+            } else if b == '\\' {
+                out.push("\\\\")
+            } else if b == '\n' {
+                out.push("\\n")
+            } else {
+                out.push("\\t")
+            }
+            chunk = i + 1
+        }
+    }
+    out.push(name[chunk..])
+    out.push("\"")
+}
+
+priv fn push_term(p: Program, id: u32, mut out: str) {
+    match p.nodes[id].kind {
+        .Var(binding) => {
+            out.push("$$")
+            out.push(p.bindings[binding].name)
+        }
+        .Con(symbol) => {
+            push_name(mut out, p.symbols[symbol - 1].name)
+            let args = p.args(id)
+            if !args.is_empty() {
+                out.push("(")
+                for i in 0..args.len() {
+                    if i > 0 {
+                        out.push(", ")
+                    }
+                    push_term(p, args[i], mut out)
+                }
+                out.push(")")
+            }
+        }
+    }
+}
+
+/// How many rules the author wrote; the world rule is the host's.
+pub fn Program.written_rules(p: Program) -> u64 {
+    let written: u64 = 0
+    for rule in p.rules {
+        if !rule.is_world() {
+            written += 1
+        }
+    }
+    written
+}
+
+/// The canonical text of a term.
+pub fn Program.term_text(p: Program, id: u32) -> str {
+    let out = ""
+    push_term(p, id, mut out)
+    out
+}
+
+/// The canonical text of a rule.
+pub fn Program.rule_text(p: Program, rule: Rule) -> str {
+    "${p.term_text(rule.lhs)} <-> ${p.term_text(rule.rhs)}"
+}

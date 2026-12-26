@@ -1,0 +1,155 @@
+namespace regret
+
+/// The deepest parenthesis nesting a term may have.
+pub const MAX_DEPTH: u64 = 256
+
+/// The most arguments a constructor may take.
+pub const MAX_ARITY: u64 = 255
+
+priv struct Parser {
+    tokens: Vec<Token>
+    at: u64
+}
+
+priv fn peek(parser: Parser) -> TokenKind {
+    parser.tokens[parser.at].kind
+}
+
+priv fn peek_span(parser: Parser) -> Span {
+    parser.tokens[parser.at].span
+}
+
+priv fn describe(parser: Parser) -> str {
+    let token_text: view str = parser.tokens[parser.at].text
+    match peek(parser) {
+        .Name => "`$token_text`",
+        .Quoted => "a quoted name",
+        .Variable => "`$$$token_text`",
+        .Exchange => "`<->`",
+        .Open => "`(`",
+        .Close => "`)`",
+        .Comma => "`,`",
+        .End => "the end of the input",
+    }
+}
+
+priv fn reject(src: Source, span: Span, message: str) -> Diagnostic {
+    Diagnostic.incoherent(message, "", src.locate(span))
+}
+
+/// The parsed arguments between `(` and `)`; the parser stands on the `(`.
+priv fn parse_args(src: Source, mut parser: Parser, mut program: Program, mut scope: Map<str, u32>, depth: u64, name: str) -> Vec<u32> fails { Diagnostic } {
+    if depth == MAX_DEPTH {
+        fail reject(src, peek_span(parser), "Terms nest at most $MAX_DEPTH parentheses deep.")
+    }
+    parser.at += 1
+    if peek(parser) == .Close {
+        fail reject(src, peek_span(parser), "`$name()` has an empty argument list. With nothing to say, write `$name`.")
+    }
+    let args: Vec<u32> = []
+    loop {
+        args.push(parse_term(src, mut parser, mut program, mut scope, depth + 1)?)
+        if peek(parser) == .Close {
+            break
+        }
+        if peek(parser) != .Comma {
+            fail reject(src, peek_span(parser), "Expected `,` or `)`, but found ${describe(parser)}.")
+        }
+        parser.at += 1
+        if peek(parser) == .Close {
+            fail reject(src, peek_span(parser), "`$name(...)` ends with a comma. Finish the thought or remove it.")
+        }
+        if args.len() == MAX_ARITY {
+            fail reject(src, peek_span(parser), "A constructor takes at most $MAX_ARITY arguments.")
+        }
+    }
+    parser.at += 1
+    args
+}
+
+priv fn parse_term(src: Source, mut parser: Parser, mut program: Program, mut scope: Map<str, u32>, depth: u64) -> u32 fails { Diagnostic } {
+    let kind = peek(parser)
+    let span = peek_span(parser)
+    if kind != .Name && kind != .Quoted && kind != .Variable {
+        fail reject(src, span, "Expected a term, but found ${describe(parser)}.")
+    }
+    let text = parser.tokens[parser.at].text.clone()
+    parser.at += 1
+    if kind == .Variable {
+        if peek(parser) == .Open {
+            fail reject(src, peek_span(parser), "A variable stands for a whole term; it takes no arguments.")
+        }
+        if !scope.contains(text) {
+            scope.insert(text.clone(), program.add_binding(text))
+        }
+        let binding = scope.lookup(text) ?? 0
+        return program.add_node(.Var(binding), [], span)
+    }
+    // Declared before the arguments are read, so that the first declaration of a
+    // name is the first place the source mentions it.
+    let first = program.symbol_id(text).is_none()
+    let symbol = program.intern(text, 0, span)
+    let args: Vec<u32> = []
+    if peek(parser) == .Open {
+        if kind == .Quoted {
+            fail reject(src, peek_span(parser), "A quoted name is only a name; it takes no arguments.")
+        }
+        args = parse_args(src, mut parser, mut program, mut scope, depth, text)?
+    }
+    if first {
+        program.symbols[symbol - 1].arity = args.len()
+    }
+    program.add_node(.Con(symbol), args, span)
+}
+
+/// Parses the rules of a `.oops` file.
+pub fn parse_program(src: Source) -> Program fails { Diagnostic } {
+    let parser = Parser { tokens: lex(src)?, at: 0 }
+    let program = Program.new()
+    if peek(parser) == .End {
+        fail reject(src, peek_span(parser), "There are no rules here. A program that says nothing cannot be undone.")
+    }
+    while peek(parser) != .End {
+        let scope: Map<str, u32> = Map.new()
+        let start = peek_span(parser).start
+        let lhs = parse_term(src, mut parser, mut program, mut scope, 0)?
+        if peek(parser) != .Exchange {
+            fail reject(src, peek_span(parser), "Expected `<->` after the left side, but found ${describe(parser)}.")
+        }
+        parser.at += 1
+        let rhs = parse_term(src, mut parser, mut program, mut scope, 0)?
+        let end = parser.tokens[parser.at - 1].span.end
+        program.rules.push(Rule { lhs, rhs, span: Span { start, end }, effect_kind: PURE_EFFECT })
+    }
+    program
+}
+
+/// Parses one variable-free term into `program`, holding it to the program's arities.
+/// The hook for runtime input: nothing executes terms in this build yet.
+priv fn parse_ground(src: Source, mut program: Program) -> u32 fails { Diagnostic } {
+    let parser = Parser { tokens: lex(src)?, at: 0 }
+    for token in parser.tokens {
+        if token.kind == .Variable {
+            fail reject(src, token.span, "An input term states facts; it has no variables.")
+        }
+    }
+    let scope: Map<str, u32> = Map.new()
+    let root = parse_term(src, mut parser, mut program, mut scope, 0)?
+    if peek(parser) != .End {
+        fail reject(src, peek_span(parser), "Expected one term, but it is followed by ${describe(parser)}.")
+    }
+    for id in program.subterms(root) {
+        let node = program.nodes[id]
+        if node.kind is .Con(symbol) && program.symbols[symbol - 1].arity != node.arity {
+            fail arity_mismatch(src, program, symbol, node, .None)
+        }
+    }
+    root
+}
+
+/// E005 for a use of `symbol` at `node` that disagrees with its declaration.
+pub fn arity_mismatch(src: Source, program: Program, symbol: u32, node: Node, rule: Option<u64>) -> Diagnostic {
+    let declared_at = src.locate(program.symbols[symbol - 1].span)
+    let name: view str = program.symbols[symbol - 1].name
+    Diagnostic.identity(name, program.symbols[symbol - 1].arity, declared_at, node.arity, src.locate(node.span), rule)
+}

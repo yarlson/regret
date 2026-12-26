@@ -1,0 +1,7 @@
+error[E010] incoherent statement
+
+  `->` only goes one way. The only operator is `<->`.
+
+  hint: And how do we get back?
+
+  at tests/golden/E010.oops:2:6

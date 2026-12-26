@@ -1,0 +1,10 @@
+error[E002] unearned arrival
+
+  $secret came from nowhere.
+
+  Nothing on the left explains it.
+  Going backwards, I would have to destroy it.
+
+  Who gave you this?
+
+  at tests/golden/E002.oops:2:24

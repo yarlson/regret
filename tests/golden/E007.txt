@@ -1,0 +1,11 @@
+error[E007] disputed past
+
+  unemployed
+
+  may have been quit (tests/golden/E007.oops:2:1)
+  or fired (tests/golden/E007.oops:3:1)
+
+  If two pasts explain the present,
+  neither can be returned to.
+
+  at tests/golden/E007.oops:3:1

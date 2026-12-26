@@ -1,0 +1,3 @@
+enter($vault)              <-> rob($vault, empty)           # Walk in with an empty bag.
+rob(item($x, $xs), $bag)   <-> rob($xs, item($x, $bag))     # Take one thing at a time.
+rob(empty, $bag)           <-> flee($bag)                   # --sorry puts it all back, in order.

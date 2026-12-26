@@ -1,0 +1,3 @@
+# One name, two sizes.
+text(ex) <-> sent
+relapse <-> text(ex, again)

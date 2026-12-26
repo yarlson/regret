@@ -1,0 +1,84 @@
+/// One clock. The picture and the sound both read the world through `tape`.
+namespace bloodshot.regret
+
+pub const END: u64 = 68_000_000_000
+/// The world stops here and never gets further.
+pub const TURN: u64 = 32_000_000_000
+pub const SORRY: u64 = 38_000_000_000
+pub const BACK: u64 = 38_500_000_000
+pub const CODA: u64 = 50_000_000_000
+pub const FINALE: u64 = 58_000_000_000
+
+priv const HAIR: u64 = 8
+
+/// When the mark snaps: gold, cash, diamonds, each leaving and then landing. The last is the end.
+pub const MARKS: [f64; 7] = [7.5, 8.5, 9.0, 10.0, 10.5, 11.5, 12.5]
+
+pub fn s(sec: f64) -> u64 { (sec * 1000.0 + 0.5).to_u64() * 1_000_000 }
+
+/// Film time to world time. Whole-number rates keep every rewound frame on a forward frame.
+pub fn tape(t: u64) -> u64 {
+    if t < TURN { t }
+    else if t <= BACK { TURN }
+    else if t < s(41.0) { settle(TURN - (t - BACK) * 4) }
+    else if t < s(43.0) { settle(s(22.0) - (t - s(41.0)) * 3) }
+    else if t < s(48.0) { settle(s(16.0) - (t - s(43.0)) * 2) }
+    else if t < CODA { settle(s(6.0) - (t - s(48.0)) * 3) }
+    else { 0 }
+}
+
+/// Frame times are rounded down to whole nanoseconds, so a multiplied one lands a few short.
+/// Put it back on the forward frame's own timestamp. On a cut, step just past it instead:
+/// going backwards, the cut belongs to the earlier shot.
+priv fn settle(w: u64) -> u64 {
+    let n = bloodshot.frame_to_ns((w * 60 + 500_000_000) / 1_000_000_000, bloodshot.Fps(60u32))
+    let off = if w > n { w - n } else { n - w }
+    if off > HAIR { return w }
+    for c in world_cuts() { if n == c { return n - HAIR } }
+    n
+}
+
+/// The world clock on the nearest whole frame, rounded up to the nanosecond.
+/// Typed text and swapped lines read this, so they agree in both directions.
+pub fn tape_frame(t: u64) -> u64 {
+    let f = (tape(t) * 60 + 500_000_000) / 1_000_000_000
+    (f * 1_000_000_000 + 59) / 60
+}
+
+/// World time to the film time at which the rewind passes it.
+pub fn untape(w: u64) -> u64 {
+    if w >= s(22.0) { BACK + (TURN - w) / 4 }
+    else if w >= s(16.0) { s(41.0) + (s(22.0) - w) / 3 }
+    else if w >= s(6.0) { s(43.0) + (s(16.0) - w) / 2 }
+    else { s(48.0) + (s(6.0) - w) / 3 }
+}
+
+pub fn world_cuts() -> Vec<u64> { [s(4.0), s(6.0), s(14.0), s(16.0), s(18.0), s(22.0), s(28.0)] }
+
+pub fn film_cuts() -> Vec<u64> {
+    let out = world_cuts()
+    for c in [TURN, s(36.0), SORRY, CODA, s(52.5), s(55.0), FINALE] { out.push(c) }
+    for c in world_cuts() { out.push(untape(c)) }
+    // The heist's trace mark snaps on and off: small hard cuts, in both directions. Rewinding,
+    // the change shows one frame after the clock reaches the same instant.
+    for m in MARKS {
+        out.push(s(m))
+        let frame = (untape(s(m)) * 60 + 500_000_000) / 1_000_000_000
+        out.push(bloodshot.frame_to_ns(frame + 1, bloodshot.Fps(60u32)))
+    }
+    out
+}
+
+test "the tape is continuous and untape inverts it" {
+    for w in world_cuts() {
+        let t = untape(w)
+        assert tape(t) < w && w - tape(t) <= HAIR
+    }
+    assert tape(0) == 0 && tape(TURN) == TURN && tape(BACK) == TURN
+    let last = TURN
+    for i in 0..720u64 {
+        let now = tape(SORRY + i * 1_000_000_000 / 60)
+        assert now <= last
+        last = now
+    }
+}

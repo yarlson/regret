@@ -1,0 +1,208 @@
+/// Everything that can be taken back. Reads only the world clock.
+namespace bloodshot.regret
+
+pub fn on_card(w: u64) -> bool { w < s(4.0) || (w >= s(18.0) && w < s(22.0)) || w >= s(28.0) }
+
+/// The white page on black: the one shot where bloom would swallow the small print.
+pub fn on_page(w: u64) -> bool { w >= s(16.0) && w < s(18.0) }
+
+/// `w` moves inside an exposure. `now` is the same clock held for the whole frame, for text that swaps.
+pub fn world(r: Rig, w: u64, now: u64, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+    if w < s(4.0) { mistakes(r, w, mut stage, mut v) }
+    else if w < s(6.0) {
+        let grow = slam(w, s(4.0), 0.2) * creep(w, s(4.0), s(6.0), 0.07)
+        word(r.code, mut stage, mut v, "op", "<->", 480.0, 130.0, 200.0, HOT, Pose { grow, lit: true })
+    }
+    else if w < s(14.0) { heist(r, w, now, mut stage, mut v) }
+    else if w < s(16.0) {
+        let grow = slam(w, s(14.0), 0.2) * creep(w, s(14.0), s(16.0), 0.06)
+        word(r.serif, mut stage, mut v, "flee", "FLEE", 480.0, 80.0, 260.0, HOT, Pose { squeeze: 0.86, grow, lit: true, tear: rip(w, s(14.0), 0.5) })
+    }
+    else if w < s(18.0) { shredder(r, w, mut stage, mut v) }
+    else if w < s(22.0) { e001(r, w, now, mut stage, mut v) }
+    else if w < s(28.0) { friday(r, w, mut stage, mut v) }
+    else { pager(r, w, now, mut stage, mut v) }
+}
+
+priv fn mistakes(r: Rig, w: u64, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+    let gone = bloodshot.ramp(w, s(2.0), bloodshot.ms(350))
+    let push = creep(w, 0, s(4.0), 0.035)
+    word(r.serif, mut stage, mut v, "no", "NO", 480.0, 40.0, 190.0, DRIED, Pose { grow: slam(w, 0, 0.25) * push, show: 1.0 - gone, tear: gone })
+    word(r.serif, mut stage, mut v, "mi", "MISTAKES.", 480.0, 220.0, 130.0, DRIED, Pose { grow: push, show: bloodshot.ramp(w, s(0.25), bloodshot.ms(350)) })
+    word(r.serif, mut stage, mut v, "made", "HAVE BEEN MADE.", 480.0, 365.0, 76.0, DRIED, Pose { grow: push, show: bloodshot.ramp(w, s(2.75), bloodshot.ms(350)) })
+}
+
+priv const LOOT: [str; 3] = ["gold", "cash", "diamonds"]
+/// Real `regret run --trace examples/heist.oops` output, one line per state.
+priv const TRACE: [str; 6] = [
+    "enter(item(gold, item(cash, item(diamonds, empty))))"
+    "rob(item(gold, item(cash, item(diamonds, empty))), empty)"
+    "rob(item(cash, item(diamonds, empty)), item(gold, empty))"
+    "rob(item(diamonds, empty), item(cash, item(gold, empty)))"
+    "rob(empty, item(diamonds, item(cash, item(gold, empty))))"
+    "flee(item(diamonds, item(cash, item(gold, empty))))"
+]
+
+/// Byte offset of `name` in `text`. Every trace state holds all three items.
+priv fn find(text: str, name: str) -> u64 {
+    for i in 0..(text.len() - name.len() + 1) {
+        if text[i..i + name.len()] == name { return i }
+    }
+    0
+}
+
+priv fn heist(r: Rig, w: u64, now: u64, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+    let step = if now < s(7.0) { 0u64 } else if now < s(8.5) { 1u64 } else if now < s(10.0) { 2u64 } else if now < s(11.5) { 3u64 } else if now < s(13.0) { 4u64 } else { 5u64 }
+    let rule = if step <= 1 { "enter($$vault)  <->  rob($$vault, empty)" } else if step <= 4 { "rob(item($$x, $$xs), $$bag)  <->  rob($$xs, item($$x, $$bag))" } else { "rob(empty, $$bag)  <->  flee($$bag)" }
+    mono(r, mut stage, mut v, "rule", rule, 60.0, 40.0, 20.0, HOT)
+
+    // One slow push on the vault and the bag, eight seconds long.
+    let z = creep(w, s(6.0), s(14.0), 0.03)
+    zoom_begin(mut stage, v, z, 480.0, 235.0)
+    mono(r, mut stage, mut v, "lv", "VAULT", 60.0, 104.0, 14.0, MID)
+    mono(r, mut stage, mut v, "lb", "BAG", 620.0, 104.0, 14.0, MID)
+    let _ = bloodshot.draw_panel_spec(mut v, "vault", ui.Rect.new(60.0, 130.0, 280.0, 210.0), bloodshot.PanelSpec { border: HOT, border_w: 2.0, fill: WASH })
+    let _ = bloodshot.draw_panel_spec(mut v, "bag", ui.Rect.new(620.0, 130.0, 280.0, 210.0), bloodshot.PanelSpec { border: MID, border_w: 1.0 })
+    stage.layer_end(v)
+    for i in 0..3u64 {
+        // Vault stacks gold on top. The bag is a stack too, so gold ends at the bottom.
+        let u = bloodshot.curve_window(w, s(7.5) + i * s(1.5), bloodshot.ms(1000), bloodshot.Ease.QuadInOut)
+        let k = i.to_f32()
+        let y0 = 158.0 + k * 56.0
+        let y1 = 270.0 - k * 56.0
+        stage.layer_begin(v, bloodshot.gpu.LayerTransform { anchor_x: 480.0, anchor_y: 235.0, sx: z, sy: z, tx: z * 560.0 * u, ty: z * (y1 - y0) * u })
+        let _ = bloodshot.draw_panel_spec(mut v, "chip$i", ui.Rect.new(80.0, y0, 118.0, 40.0), bloodshot.PanelSpec { fill: CARD })
+        mono(r, mut stage, mut v, "name$i", LOOT[i], 92.0, y0 + 11.0, 16.0, DRIED)
+        stage.layer_end(v)
+    }
+
+    // The item on the move is marked in the trace too, in inverse: where it was, then where it lands.
+    mono(r, mut stage, mut v, "trace", TRACE[step], 60.0, 400.0, 16.0, PALE)
+    for i in 0..6u64 {
+        if now < s(MARKS[i]) || now >= s(MARKS[i + 1]) { continue }
+        let name = LOOT[i / 2]
+        let text = TRACE[step]
+        let x = 60.0 + r.code.advance(text[0..find(text, name)], 16.0)
+        let wide = r.code.advance(name, 16.0)
+        // A layer draws over the line, so the block covers the word and reprints it dark.
+        stage.layer_begin(v, bloodshot.gpu.LayerTransform {})
+        let _ = bloodshot.draw_panel_spec(mut v, "mark$i", ui.Rect.new(x - 2.0, 397.0, wide + 4.0, 26.0), bloodshot.PanelSpec { fill: CARD })
+        mono(r, mut stage, mut v, "hit$i", name, x, 400.0, 16.0, DRIED)
+        stage.layer_end(v)
+    }
+}
+
+/// The whole of `examples/shredder_bad.oops`, set on a 48 column page. Twelve strips take four
+/// columns each, so every glyph falls with its own paper and `<->` stays in one piece.
+priv const PAGE_NOTE: str = "# Refused: the document cannot be brought back. "
+priv const PAGE_RULE: str = "           shred($$document) <-> confetti        "
+
+priv fn shredder(r: Rig, w: u64, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+    mono(r, mut stage, mut v, "bad", "examples/shredder_bad.oops", 60.0, 40.0, 20.0, HOT)
+    let z = creep(w, s(16.0), s(18.0), 0.025)
+    let wide = r.code.advance(PAGE_NOTE, 18.0) / 12.0
+    let left = 480.0 - wide * 6.0
+    // The strips fall out of the bottom of the frame.
+    stage.bleed_begin(v)
+    for i in 0..12u64 {
+        let k = i.to_f32()
+        let lag = i * bloodshot.ms(28)
+        let u = bloodshot.curve_window(w, s(16.6) + lag, bloodshot.ms(950), bloodshot.Ease.QuadInOut)
+        let x = left + k * wide
+        let cx = x + wide * 0.5
+        let turn = (if i % 2 == 0 { 1.0 } else { -1.0 }) * (3.0 + (i % 3).to_f32() * 3.0) * u
+        stage.layer_begin(v, bloodshot.gpu.LayerTransform {
+            anchor_x: cx, anchor_y: 225.0, sx: z, sy: z, rotate_deg: turn
+            tx: (cx - 480.0) * (z - 1.0) + (k - 5.5) * 4.0 * u, ty: 335.0 * u, opacity: 1.0 - 0.45 * u
+        })
+        // Half a point of overlap closes the seams while the page is whole.
+        let _ = bloodshot.draw_panel_spec(mut v, "strip$i", ui.Rect.new(x, 100.0, wide + 0.5, 250.0), bloodshot.PanelSpec { fill: PALE })
+        let note = PAGE_NOTE[i * 4..i * 4 + 4]
+        let rule = PAGE_RULE[i * 4..i * 4 + 4]
+        if note != "    " { mono(r, mut stage, mut v, "note$i", note, x, 172.0, 18.0, DRIED) }
+        if rule != "    " { mono(r, mut stage, mut v, "page$i", rule, x, 232.0, 18.0, DRIED) }
+        stage.layer_end(v)
+    }
+    stage.bleed_end(v)
+}
+
+priv fn e001(r: Rig, w: u64, now: u64, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+    let grow = slam(w, s(18.0), 0.25) * creep(w, s(18.0), s(22.0), 0.05)
+    word(r.serif, mut stage, mut v, "e", "E001", 480.0, 36.0, 160.0, DRIED, Pose { squeeze: 0.82, grow, tear: rip(w, s(18.0), 0.5) })
+    let lines = ["error[E001] irreversible decision", "$$document has disappeared.", "Where exactly do you expect me to", "get it from when we go backwards?", "Think about what you've done."]
+    let ys: [f32; 5] = [246.0, 288.0, 330.0, 358.0, 400.0]
+    let at: [f64; 5] = [18.25, 18.75, 19.5, 19.5, 20.5]
+    zoom_begin(mut stage, v, creep(w, s(18.0), s(22.0), 0.03), 480.0, 330.0)
+    for i in 0..5u64 {
+        line(r, mut stage, mut v, "e$i", lines[i], 270.0, ys[i], 20.0, DRIED, now, s(at[i]))
+    }
+    stage.layer_end(v)
+}
+
+priv const ROWS: [str; 4] = ["skip_tests", "drop_indexes", "yolo_cache", "prod_on_fire"]
+priv const ROW_PT: [f32; 4] = [72.0, 76.0, 82.0, 88.0]
+priv const ROW_TOP: [f32; 4] = [84.0, 162.0, 246.0, 338.0]
+/// How hard each arrival knocks everything above it, in points and degrees.
+priv const ROW_PUSH: [f32; 4] = [3.0, 4.0, 6.0, 11.0]
+priv const ROW_TWIST: [f32; 4] = [0.0, 0.5, -0.8, 1.2]
+
+pub fn arrival(i: u64) -> u64 { s(23.5) + i * s(1.0) }
+
+/// A knock that peaks 140 ms after `at` and dies away. No sudden start, so it reverses cleanly.
+priv fn knock(w: u64, at: u64) -> f32 {
+    if w < at { return 0.0 }
+    let x = (w - at).to_f32() / 140_000_000.0
+    if x > 9.0 { 0.0 } else { x * std.f32.exp(1.0 - x) }
+}
+
+priv fn friday(r: Rig, w: u64, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+    let shove = 0.0f32
+    for j in 0..4u64 { shove += ROW_PUSH[j] * knock(w, arrival(j)) }
+    stage.layer_begin(v, bloodshot.gpu.LayerTransform { anchor_x: 480.0, anchor_y: 50.0, ty: -0.35 * shove, sx: creep(w, s(22.0), s(28.0), 0.02), sy: creep(w, s(22.0), s(28.0), 0.02) })
+    mono(r, mut stage, mut v, "head", "friday(alex, \"quick hotfix\", change(skip_tests, change(drop_indexes, change(yolo_cache, none))))", 60.0, 44.0, 14.0, HOT)
+    stage.layer_end(v)
+    for i in 0..4u64 {
+        let at = arrival(i)
+        let show = bloodshot.ramp(w, at, bloodshot.ms(450))
+        if show <= 0.0 { continue }
+        let land = bloodshot.curve_window(w, at, bloodshot.ms(300), bloodshot.Ease.QuadOut)
+        let up = 0.0f32
+        let turn = 0.0f32
+        for j in (i + 1)..4u64 {
+            up += ROW_PUSH[j] * knock(w, arrival(j))
+            turn += ROW_TWIST[j] * knock(w, arrival(j)) * (if i % 2 == 0 { 1.0 } else { -1.0 })
+        }
+        let last = i == 3
+        let grow = (1.14 - 0.14 * land) * creep(w, at, s(28.0), 0.045)
+        word(r.serif, mut stage, mut v, "row$i", ROWS[i], 480.0, ROW_TOP[i], ROW_PT[i], if last { HOT } else { PALE },
+            Pose { grow, dy: 24.0 * (1.0 - land) - up, turn, show, lit: last })
+    }
+}
+
+/// One ring a second spreads from the time: the pager, ringing. The line is a hairline on purpose:
+/// the rewind plays four of them a second, and anything wider counts as flashing.
+priv fn rings(w: u64, mut v: ui.View<bloodshot.PreviewMsg>) {
+    let sk = bloodshot.Sketch.new()
+    for k in 0..4u64 {
+        let at = s(28.0) + k * s(1.0)
+        if w < at { continue }
+        let u = bloodshot.ramp(w, at, bloodshot.ms(1100))
+        if u >= 1.0 { continue }
+        let left = 1.0 - u
+        let radius = 130.0 + 460.0 * (1.0 - left * left)
+        sk.arc(ui.canvas.Pt.new(480.0, 166.0), radius, 0.0, 6.2831855,
+            ui.canvas.StrokeStyle { width: 1.25, ink: bloodshot.with_alpha(DRIED, 0.9 * left) })
+    }
+    v.canvas("rings", ui.Size { w: 960.0, h: 540.0 }, { mut c, _ => let _ = bloodshot.paint_sketch(sk, mut c) })
+}
+
+priv fn pager(r: Rig, w: u64, now: u64, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+    rings(w, mut v)
+    let grow = slam(w, s(28.0), 0.25) * creep(w, s(28.0), s(32.0), 0.05)
+    word(r.serif, mut stage, mut v, "pm", "5:01 PM", 480.0, 40.0, 200.0, DRIED, Pose { squeeze: 0.86, grow, tear: rip(w, s(28.0), 0.5) })
+    zoom_begin(mut stage, v, creep(w, s(28.0), s(32.0), 0.03), 480.0, 330.0)
+    line_mid(r, mut stage, mut v, "p1", "PAGER ALERT (5:01 PM FRIDAY):", 290.0, 20.0, DRIED, now, s(28.5))
+    line_mid(r, mut stage, mut v, "p2", "page(oncall, incident(alex, \"quick hotfix\"))", 318.0, 20.0, DRIED, now, s(28.5))
+    line_mid(r, mut stage, mut v, "p3", "On-call has been woken up. There is no un-ringing this bell.", 368.0, 20.0, DRIED, now, s(29.5))
+    stage.layer_end(v)
+}

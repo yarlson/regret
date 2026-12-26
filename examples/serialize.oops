@@ -1,0 +1,5 @@
+# A tree flattened to a token stream, and rebuilt by running it backwards.
+save($t)                          <-> ser(push($t, nil), eof)
+ser(push(leaf($x), $s), $out)     <-> ser($s, lit($x, $out))
+ser(push(node($l, $r), $s), $out) <-> ser(push($l, push($r, $s)), fork($out))
+ser(nil, $out)                    <-> saved($out)

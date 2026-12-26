@@ -1,0 +1,2 @@
+not(true)  <-> false  # Negation is its own apology:
+not(false) <-> true   # backwards, this is the question that was asked.

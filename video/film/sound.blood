@@ -1,0 +1,144 @@
+/// Two clocks. World sounds go into `forward`, so the rewind plays them backwards.
+/// Film sounds go into `mix`, and only ever run forwards.
+namespace bloodshot.regret
+
+/// The pager: two bright notes trilled. The only sound that is meant to annoy.
+priv fn ring(mut track: audio.sfx.Track, at: u64, gain: f64) {
+    for i in 0..6u64 {
+        let note = if i % 2 == 0 { 1568.0 } else { 2093.0 }
+        track.glide_tone(at + i * bloodshot.ms(65), 75.0, note, note, 0.25, 0.25, gain)
+    }
+}
+
+/// Key ticks under a line typed at 60 characters a second.
+priv fn typing(mut track: audio.sfx.Track, at: u64, chars: u64) {
+    let i = 0u64
+    while i < chars {
+        track.key_tick(at + i * 1_000_000_000 / 60, -0.12, 0.9)
+        i += 4
+    }
+}
+
+/// The 32 s the world lives through. Only this buffer is ever played backwards.
+priv fn forward() -> audio.Buffer {
+    let sc = audio.Score.new(audio.Groove.straight(120.0), audio.Key.d_phrygian(), TURN)
+    let kit = audio.Rack.braun_kit()
+    let sub = audio.Rack.warm_analog_sub()
+    sc.drums(kit, .Kick, 3u32, 8u32, "x...x...x...x...", "9...7...8...7...")
+    sc.drums(kit, .ClosedHat, 5u32, 8u32, "..x...x...x...x.", "..4...3...4...3.")
+    sc.reese(sub, 3u32, 8u32, "1~~.1.1.2~~.1.1.", "8...6.6.8...6.6.", 1, 0.0, audio.ReeseTone {})
+    sc.drums(kit, .Kick, 11u32, 14u32, "x..x..x.x..x..x.", "9..6..7.9..6..7.")
+    sc.reese(sub, 11u32, 14u32, "1.1.2.1.1.1.2.2.", "8.6.8.6.8.6.8.8.", 1, 0.0, audio.ReeseTone { grit: 0.6 })
+    for at in [0.1f64, 0.35, 4.0, 14.0, 18.0, 28.0] { sc.boom(audio.BoomSpec { at_ns: s(at) }) }
+    sc.braam(audio.BraamSpec { at_ns: s(18.0), dur_ns: s(3.5) })
+    sc.braam(audio.BraamSpec { at_ns: s(28.0), dur_ns: s(3.5), midi: 26.0 })
+    // The shredder's teeth: a ratchet every 45 ms, climbing as the motor strains.
+    for i in 0..30u64 {
+        let vel = if i % 3 == 0 { 1.0 } else { 0.7 }
+        sc.drum_hit(audio.DrumSpec { rack: kit, at_ns: s(16.6) + i * bloodshot.ms(45), role: .FoleyRatchet, vel, pitch_st: -5.0 + (i % 4).to_f32() + i.to_f32() * 0.1 })
+    }
+
+    let track = audio.sfx.Track.new(TURN, 48000u32)
+    track.mix_buffer(sc.bounce_raw(audio.KitBank.empty()), 0, 0.0)
+
+    // "NO" is torn off.
+    track.sweep(s(2.0), 350.0, 5200.0, 420.0, 1.4, -0.45, 0.45, 0.55)
+    track.sweep(s(2.04), 260.0, 3100.0, 900.0, 3.0, 0.3, -0.3, 0.3)
+    // Each item crosses from left to right, then locks.
+    for i in 0..3u64 {
+        let at = s(7.5) + i * s(1.5)
+        track.whoosh(at, 1000.0, 190.0, 1100.0 + i.to_f64() * 180.0, -0.7, 0.7, .Hero)
+        // Bolt and tumbler: two hits, so the lock cuts through the kick it lands on.
+        track.lock_hit(at + s(1.0), 660.0 + i.to_f64() * 110.0, 0.55, .Hero)
+        track.lock_hit(at + s(1.0) + bloodshot.ms(12), 990.0 + i.to_f64() * 165.0, 0.45, .Hero)
+        track.mouse_click(at + s(1.0), 0.55, 0.7)
+        track.strike(at + s(1.0), .Metal, 1320.0 + i.to_f64() * 160.0, 70.0, 0.95, 0.55, 0.75)
+    }
+    // Low motor under the shredder.
+    track.glide_tone(s(16.55), 1450.0, 52.0, 78.0, -0.1, 0.1, 0.42)
+    track.glide_tone(s(16.55), 1450.0, 104.0, 151.0, 0.1, -0.1, 0.16)
+    // Typed lines.
+    typing(mut track, s(18.25), 33)
+    typing(mut track, s(18.75), 27)
+    typing(mut track, s(19.5), 33)
+    typing(mut track, s(20.5), 29)
+    typing(mut track, s(28.5), 44)
+    typing(mut track, s(29.5), 60)
+    // Each disaster lands harder than the last.
+    for i in 0..4u64 {
+        let k = i.to_f64()
+        let at = arrival(i)
+        track.stamp_thunk(at, 0.0, 0.5 + k * 0.22)
+        track.sub_lock(at, 120.0 + k * 35.0, 44.0 + k * 6.0, 260.0, 0.22 + k * 0.1)
+    }
+    for i in 0..4u64 { ring(mut track, s(28.0) + i * s(1.0), 0.26) }
+    track.to_buffer()
+}
+
+/// Reads the forward mix through the same tape as the picture.
+priv fn rewound(fwd: audio.Buffer) -> audio.Buffer {
+    let n = END * 48 / 1_000_000
+    let out = audio.Buffer.silent(48000u32, n)
+    let src = fwd.frames()
+    // Played at up to four times speed, ticks and the pager climb to 8 kHz. A two-pole low-pass
+    // at about 2.6 kHz keeps the rewind sounding like tape, and dark.
+    let near: [f32; 2] = [0.0, 0.0]
+    let far: [f32; 2] = [0.0, 0.0]
+    for i in 0..n {
+        let t = i * 1_000_000 / 48
+        if (t >= TURN && t < BACK) || t >= CODA { continue }
+        let f = tape(t).to_f64() * 0.000048
+        let a = f.to_u64()
+        if a + 1 < src {
+            let k = (f - a.to_f64()).to_f32()
+            // The rewind snaps to silence just before the ending.
+            let left = 1.0 - bloodshot.ramp(t, s(49.5), bloodshot.ms(350))
+            let g = if t >= BACK { left * left } else { 1.0 }
+            for c in 0..2u64 {
+                let x = fwd.samples[a*2 + c] * (1.0 - k) + fwd.samples[a*2 + 2 + c] * k
+                near[c] += 0.29 * (x - near[c])
+                far[c] += 0.29 * (near[c] - far[c])
+                out.samples[i*2 + c] = far[c] * g
+            }
+        }
+    }
+    out
+}
+
+pub fn mix() -> audio.Buffer {
+    let end = audio.Score.new(audio.Groove.straight(120.0), audio.Key.d_phrygian(), END)
+    end.boom(audio.BoomSpec { at_ns: s(37.0), midi: 26.0 })
+    for at in [50.0f64, 52.5, 55.0, 58.0] { end.boom(audio.BoomSpec { at_ns: s(at) }) }
+    end.swell(audio.SwellCue { end_ns: s(58.0), len_ns: s(2.0) })
+    end.braam(audio.BraamSpec { at_ns: s(58.0), dur_ns: s(10.0), dissonant_st: 0.0 })
+    let track = audio.sfx.Track.new(END, 48000u32)
+    track.mix_buffer(rewound(forward()), 0, -3.0)
+    track.mix_buffer(end.bounce_raw(audio.KitBank.empty()), 0, -3.0)
+    for i in 0..12u64 { track.key_tick(s(36.0) + i * bloodshot.ms(62), 0.0, 0.5) }
+    track.key_tick(s(32.75), 0.0, 0.8)
+    // Tape stop: the machine winds down to nothing on `--sorry`.
+    track.glide_tone(s(36.93), 560.0, 220.0, 95.0, 0.0, 0.0, 0.34)
+    track.glide_tone(s(37.0), 1000.0, 220.0, 30.0, 0.0, 0.0, 0.42)
+    track.glide_tone(s(37.0), 1000.0, 331.0, 45.0, -0.3, 0.3, 0.14)
+    // The pager card comes back with a thud, and rings once more, forwards.
+    track.sub_lock(SORRY, 140.0, 46.0, 420.0, 0.5)
+    ring(mut track, SORRY, 0.2)
+    // A sub rises into the title, so the last quiet moment before the fade is not the riser.
+    track.glide_tone(s(56.6), 2800.0, 36.0, 98.0, 0.0, 0.0, 0.3)
+    track.add_room_tone(-46.0)
+    let out = track.master_clean(-14.0, -1.5)
+    // The room tone may not start mid-air. The last chord fades evenly in decibels, so the
+    // noise floor never steps.
+    let n = out.frames()
+    for i in 0..2880u64 {
+        let head = i.to_f32() / 2880.0
+        for c in 0..2u64 { out.samples[i*2 + c] *= head * head }
+    }
+    let fade = 120_000u64
+    for i in 0..fade {
+        let u = i.to_f32() / fade.to_f32()
+        let gain = std.f32.exp(-7.2 * u) * (if i + 4800 > fade { (fade - i).to_f32() / 4800.0 } else { 1.0 })
+        for c in 0..2u64 { out.samples[(n - fade + i)*2 + c] *= gain }
+    }
+    out
+}

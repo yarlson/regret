@@ -1,0 +1,154 @@
+namespace regret
+
+priv fn module(text: str) -> str fails { Diagnostic, Rejected } {
+    let verified = accept(text)?
+    emit_llvm(verified, "arm64-apple-darwin", .None, .None)
+}
+
+priv fn example_module(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Diagnostic, Rejected } {
+    module(std.sys.Fs.read_text("examples/$name.oops")?)?
+}
+
+priv fn occurrences(text: str, needle: str) -> u64 fails { std.NotFound } {
+    let count: u64 = 0
+    let at: u64 = 0
+    while text[at..].contains(needle) {
+        at = text.find_from(needle, at)? + needle.len()
+        count += 1
+    }
+    count
+}
+
+/// The text from `open` to the first `close` after it.
+priv fn between(text: str, open: str, close: str) -> str fails { std.NotFound } {
+    let from = text.find(open)?
+    let to = text.find_from(close, from)?
+    text[from..to]
+}
+
+/// Calls in the step functions; the declaration is not a call.
+priv fn allocations(ir: str) -> u64 fails { std.NotFound } {
+    occurrences(ir, "call ptr @rt_alloc")?
+}
+
+priv fn frees(ir: str) -> u64 fails { std.NotFound } {
+    occurrences(ir, "call void @rt_free_shell")?
+}
+
+test "the good shredder only renames its one shell" {
+    provide { std.sys.Host } {
+        let ir = example_module("shredder_good")?
+        assert allocations(ir)? == 0 && frees(ir)? == 0
+        for function in ["regret_step_fwd", "regret_step_bwd"] {
+            let body = between(ir, "define i32 @$function(", "\n}\n")?
+            let commit = between(body, "r1.commit:", "ret i32 1")?
+            assert occurrences(commit, "store ")? == 1
+            assert commit.contains("store i32 ") && commit.contains(", ptr %root, align 4")
+        }
+    }
+}
+
+test "moving an item from vault to bag allocates nothing" {
+    provide { std.sys.Host } {
+        let ir = example_module("heist")?
+        for function in ["regret_step_fwd", "regret_step_bwd"] {
+            let body = between(ir, "define i32 @$function(", "\n}\n")?
+            let commit = between(body, "r2.commit:", "ret i32 2")?
+            assert allocations(commit)? == 0 && frees(commit)? == 0
+        }
+        // The other two rules do change the number of shells.
+        assert allocations(ir)? > 0 && frees(ir)? > 0
+    }
+}
+
+test "every new shell is allocated before anything is written" {
+    let ir = module("a($$x) <-> b(c, d($$x))")?
+    let body = between(ir, "define i32 @regret_step_fwd(", "\n}\n")?
+    let commit = between(body, "r1.commit:", "\nmiss:")?
+    assert allocations(commit)? == 2
+    assert commit.find("store ")? > commit.find_from("call ptr @rt_alloc", commit.find("call ptr @rt_alloc")? + 1)?
+    // The second failure releases the first shell and joins the first failure,
+    // which has nothing to release.
+    assert occurrences(commit, "call void @rt_free_shell")? == 1
+    assert occurrences(commit, "ret i32 -1")? == 1
+    assert commit.contains("oom.r1.0:\n  ret i32 -1\n")
+    assert commit.contains("oom.r1.1:\n  call void @rt_free_shell(ptr %r1.new")
+    assert commit.ends_with("  br label %oom.r1.0")
+}
+
+test "out of memory cleanup grows with the shells, not their square" {
+    let text = "start($$x) <-> wide("
+    for i in 0..200 {
+        text.push("c$i, ")
+    }
+    text.push("$$x)")
+    let ir = module(text)?
+    let body = between(ir, "define i32 @regret_step_fwd(", "\n}\n")?
+    // `wide` and its 200 constants are new; only the shell of `start` is left over.
+    assert allocations(body)? == 201
+    assert occurrences(body, "br label %oom.r1.")? == 200
+    assert frees(body)? == 201
+    assert occurrences(body, "ret i32 -1")? == 1
+    // Each block frees one shell and hands on to the block before it.
+    assert body.contains("oom.r1.200:\n  call void @rt_free_shell(ptr %r1.new")
+    assert !body.contains("oom.r1.201")
+}
+
+test "a probe returns before any allocation or write" {
+    let ir = module("a($$x) <-> b(c($$x))")?
+    let body = between(ir, "define i32 @regret_step_fwd(", "r1.commit:")?
+    assert body.contains("icmp eq i32 %commit, 0")
+    assert allocations(body)? == 0 && occurrences(body, "store ")? == 0
+}
+
+test "arity is checked before any child is loaded" {
+    let ir = module("f(g($$x), h) <-> k($$x)")?
+    let body = between(ir, "define i32 @regret_step_fwd(", "\n}\n")?
+    assert body.find("icmp eq i32 %sym1.a, 2")? < body.find("i32 0, i32 2, i64 0")?
+    assert body.find(".a")? < body.find("i32 0, i32 2, i64")?
+}
+
+test "strings are escaped byte by byte" {
+    let ir = module(r#"note("i miss you", "say \"no\"", "back\\slash", "né\n\t") <-> kept"#)?
+    assert ir.contains(r#"[11 x i8] c"i miss you\00""#)
+    assert ir.contains(r#"[9 x i8] c"say \22no\22\00""#)
+    assert ir.contains(r#"[11 x i8] c"back\5Cslash\00""#)
+    // n, the two bytes of é, newline and tab.
+    assert ir.contains(r#"[6 x i8] c"n\C3\A9\0A\09\00""#)
+    assert !ir.contains("é")
+}
+
+test "only opaque pointers are emitted" {
+    provide { std.sys.Host } {
+        for name in ["hello", "bool", "heist", "shredder_good", "rle", "serialize", "migrate", "transfer", "breakup"] {
+            let ir = example_module(name)?
+            assert !ir.contains("i8*") && !ir.contains("ptr*") && !ir.contains("%Term*")
+        }
+    }
+}
+
+test "the target triple is left out when unknown" {
+    let verified = accept("a <-> b")?
+    assert !emit_llvm(verified, "", .None, .None).contains("target triple")
+    assert emit_llvm(verified, "x86_64-unknown-linux-gnu", .None, .None).contains("target triple = \"x86_64-unknown-linux-gnu\"\n")
+}
+
+test "the same program always lowers to the same module" {
+    provide { std.sys.Host } {
+        for name in ["heist", "rle", "breakup"] {
+            assert example_module(name)? == example_module(name)?
+        }
+    }
+}
+
+test "only a lone ground rule embeds its ending" {
+    assert embedded_default_bwd(accept("silence <-> hello(world)")?) == .Some("hello(world)")
+    assert embedded_default_bwd(accept("shred($$d) <-> confetti($$d)")?).is_none()
+    assert embedded_default_bwd(accept("a <-> b  b <-> c")?).is_none()
+}
+
+test "the world rule is compiled with a synthetic location" {
+    let ir = module("a($$r) <-> outside($$r, nil, ok)")?
+    assert ir.contains("i32 0, i32 0, i32 1 }")
+    assert ir.contains("c\"outside($$request, $$diary, $$then) <-> inside($$then, did($$request, $$diary))\\00\"")
+}

@@ -1,0 +1,1 @@
+shred($document) <-> confetti($document)  # The same confetti, but you kept the document.

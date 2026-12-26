@@ -1,0 +1,231 @@
+namespace regret
+
+/// How many times `symbol` appears anywhere in the program.
+priv fn symbol_uses(program: Program, symbol: u32) -> u64 {
+    let uses: u64 = 0
+    for rule in program.rules {
+        for id in program.rule_terms(rule) {
+            if program.nodes[id].kind == .Con(symbol) {
+                uses += 1
+            }
+        }
+    }
+    uses
+}
+
+/// A new symbol named `base`, or `base_2`, `base_3`, ... if that is taken.
+priv fn fresh_symbol(mut program: Program, base: str, arity: u64) -> u32 {
+    let name = base.clone()
+    let suffix: u64 = 2
+    while program.symbol_id(name).is_some() {
+        name = "${base}_$suffix"
+        suffix += 1
+    }
+    program.intern(name, arity, Span.world())
+}
+
+/// Gives each extra copy of a variable its own name, shared between the sides.
+priv fn separate_copies(mut program: Program, rule: Rule) {
+    let occurrences = program.occurrences(rule)
+    let taken: Set<str> = Set.new()
+    for seen in occurrences {
+        taken.insert(program.bindings[seen.binding].name.clone())
+    }
+    for seen in occurrences {
+        let base = program.bindings[seen.binding].name.clone()
+        let copies = if seen.left.len() > seen.right.len() {
+            seen.left.len()
+        } else {
+            seen.right.len()
+        }
+        let suffix: u64 = 1
+        for copy in 1..copies {
+            suffix += 1
+            while taken.contains("${base}_$suffix") {
+                suffix += 1
+            }
+            let binding = program.add_binding("${base}_$suffix")
+            if copy < seen.left.len() {
+                program.nodes[seen.left[copy]].kind = .Var(binding)
+            }
+            if copy < seen.right.len() {
+                program.nodes[seen.right[copy]].kind = .Var(binding)
+            }
+        }
+    }
+}
+
+/// A bare variable given a name to stand in; any other term unchanged.
+priv fn name_bare_side(mut program: Program, side: u32, base: str) -> u32 {
+    if program.nodes[side].kind is .Var(_) {
+        let symbol = fresh_symbol(mut program, base, 1)
+        let args: Vec<u32> = [side]
+        program.add_node(.Con(symbol), args, Span.world())
+    } else {
+        side
+    }
+}
+
+/// `side` with the variables `missing` added: as further arguments when its
+/// constructor is used nowhere else, otherwise beside it in a `kept(...)`.
+priv fn keep(mut program: Program, side: u32, missing: Vec<u32>) -> u32 {
+    if missing.is_empty() {
+        return side
+    }
+    let .Con(symbol) = program.nodes[side].kind else {
+        return side
+    }
+    let args = program.args(side)
+    let extend = symbol_uses(program, symbol) == 1
+        && is_bare_name(program.symbols[symbol - 1].name)
+        && args.len() + missing.len() <= MAX_ARITY
+    if !extend {
+        args = [side]
+    }
+    for binding in missing {
+        args.push(program.add_node(.Var(binding), [], Span.world()))
+    }
+    let head = if extend {
+        symbol
+    } else {
+        fresh_symbol(mut program, "kept", args.len())
+    }
+    program.add_node(.Con(head), args, Span.world())
+}
+
+/// A rewrite of the rule that satisfies linearity and names both sides.
+priv fn balanced(mut program: Program, index: u64) -> str {
+    let rule = program.rules[index]
+    separate_copies(mut program, rule)
+    let lhs = name_bare_side(mut program, rule.lhs, "given")
+    let rhs = name_bare_side(mut program, rule.rhs, "received")
+    let missing_left: Vec<u32> = []
+    let missing_right: Vec<u32> = []
+    for seen in program.occurrences(Rule { lhs, rhs, span: rule.span, effect_kind: rule.effect_kind }) {
+        if seen.left.is_empty() {
+            missing_left.push(seen.binding)
+        }
+        if seen.right.is_empty() {
+            missing_right.push(seen.binding)
+        }
+    }
+    let kept_left = keep(mut program, lhs, missing_left)
+    let kept_right = keep(mut program, rhs, missing_right)
+    "${program.term_text(kept_left)} <-> ${program.term_text(kept_right)}"
+}
+
+/// Renames each wrongly sized constructor in the rule after its size. The new
+/// name is one the program does not use; `resized` remembers it by old name and
+/// size, so that every rule is told the same one.
+priv fn resize(mut program: Program, index: u64, mut resized: Map<str, u32>) {
+    let rule = program.rules[index]
+    for id in program.rule_terms(rule) {
+        let node = program.nodes[id]
+        if node.kind is .Con(symbol) && program.symbols[symbol - 1].arity != node.arity {
+            let name = "${program.symbols[symbol - 1].name}_${node.arity}"
+            if !resized.contains(name) {
+                let made = fresh_symbol(mut program, name, node.arity)
+                resized.insert(name.clone(), made)
+            }
+            program.nodes[id].kind = .Con(resized.lookup(name) ?? symbol)
+        }
+    }
+}
+
+/// `side` under a root no other rule uses, so it cannot overlap anything.
+priv fn renamed(mut program: Program, side: u32) -> u32 {
+    let .Con(symbol) = program.nodes[side].kind else {
+        return side
+    }
+    let name = program.symbols[symbol - 1].name.clone()
+    let args = program.args(side)
+    let fresh = fresh_symbol(mut program, name, args.len())
+    program.add_node(.Con(fresh), args, Span.world())
+}
+
+priv fn suggestion(mut program: Program, index: u64, codes: Set<str>, mut resized: Map<str, u32>) -> str {
+    if codes.contains("E005") {
+        // The arity clash hid the later laws from this rule, so repair those too.
+        resize(mut program, index, mut resized)
+        return balanced(mut program, index)
+    }
+    if codes.contains("E006") || codes.contains("E007") {
+        let rule = program.rules[index]
+        if codes.contains("E006") {
+            rule.lhs = renamed(mut program, rule.lhs)
+        }
+        if codes.contains("E007") {
+            rule.rhs = renamed(mut program, rule.rhs)
+        }
+        return program.rule_text(rule)
+    }
+    if codes.contains("E008") {
+        return "deleting this rule. Nothing will change."
+    }
+    if codes.contains("E009") {
+        return "carrying every did(...) across unchanged, and handing\n                     outside($$request, $$diary, $$then) to the world when something must happen."
+    }
+    balanced(mut program, index)
+}
+
+/// The therapy report for a program that was refused: what is wrong, then what
+/// to write instead for each offending rule.
+pub fn prescribe(src: Source, move rejected: Rejected) -> str {
+    let out = "therapy for ${src.name}\n\n"
+    out.push(render_all(rejected.diagnostics))
+    out.push("\nLet us talk about it.\n")
+    let treated: Set<u64> = Set.new()
+    let resized: Map<str, u32> = Map.new()
+    for diagnostic in rejected.diagnostics {
+        let .Some(index) = diagnostic.rule else {
+            continue
+        }
+        if !treated.insert(index) {
+            continue
+        }
+        let codes: Set<str> = Set.new()
+        for other in rejected.diagnostics {
+            if other.rule is .Some(blamed) && blamed == index {
+                codes.insert(other.code.label())
+            }
+        }
+        let rule = rejected.program.rules[index]
+        out.push("\n  ${src.locate(rule.span)}\n")
+        out.push("  You wrote:         ${rejected.program.rule_text(rule)}\n")
+        out.push("  Have you tried:    ${suggestion(mut rejected.program, index, codes, mut resized)}\n")
+    }
+    out
+}
+
+/// The therapy report for a program that obeys every law.
+pub fn reassure(src: Source, verified: VerifiedProgram) -> str {
+    let written = verified.program.written_rules()
+    let out = "therapy for ${src.name}\n\n"
+    out.push("Rules: $written. Not one of them forgets anything.\n\n")
+    push_shapes(verified, mut out)
+    out.push("beginnings:\n")
+    push_patterns(src, verified.program, verified.starts, true, mut out)
+    out.push("endings:\n")
+    push_patterns(src, verified.program, verified.ends, false, mut out)
+    if has_world(verified.program) {
+        out.push("\nThis program touches the world. Going back restores the term, not the world:\nfor that, all REGRET can do is apologise.\n")
+    }
+    if verified.starts.is_empty() {
+        out.push("\nThere is no beginning: every state came from somewhere. Bring your own with --input.\n")
+    }
+    out
+}
+
+/// A term to rehearse when no default exists: the left side of a rule that may
+/// begin a run or, on a pure cycle, of the first rule. Only ever run dry.
+pub fn rehearsal_seed(verified: VerifiedProgram) -> Option<str> {
+    if verified.program.rules.is_empty() {
+        return .None
+    }
+    let index: u64 = if verified.starts.is_empty() {
+        0
+    } else {
+        verified.starts[0]
+    }
+    synthesize(verified.program, verified.shapes, verified.program.rules[index].lhs)
+}

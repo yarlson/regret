@@ -1,0 +1,41 @@
+namespace regret
+
+/// A source named `t.oops`, so expected locations are short.
+priv fn source_of(text: str) -> Source {
+    Source.new("t.oops", text.clone())
+}
+
+/// Everything `text` is refused for; empty if it is accepted.
+priv fn diagnose(text: str) -> Vec<Diagnostic> {
+    let source = source_of(text)
+    try {
+        let program = parse_program(source)?
+        let _ = verify(source, move program)?
+        []
+    } catch {
+        Diagnostic { code, body, at, rule } => [Diagnostic { code, body: body.clone(), at: at.clone(), rule }],
+        Rejected { program: _, diagnostics } => diagnostics.clone(),
+    }
+}
+
+/// The codes `text` is refused for, in order.
+priv fn codes(text: str) -> str {
+    let out = ""
+    for diagnostic in diagnose(text) {
+        if !out.is_empty() {
+            out.push(" ")
+        }
+        out.push(diagnostic.code.label())
+    }
+    out
+}
+
+priv fn report(text: str) -> str {
+    render_all(diagnose(text))
+}
+
+priv fn accept(text: str) -> VerifiedProgram fails { Diagnostic, Rejected } {
+    let source = source_of(text)
+    let program = parse_program(source)?
+    verify(source, move program)?
+}

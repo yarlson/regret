@@ -1,0 +1,67 @@
+namespace regret
+
+/// A half-open byte range in a source file.
+@derive(Copy, Eq)
+pub struct Span {
+    pub start: u32
+    pub end: u32
+}
+
+/// The span of the host-supplied world rule, which no file contains.
+pub fn Span.world() -> Span {
+    Span { start: std.u32.MAX, end: std.u32.MAX }
+}
+
+/// A 1-based line and column. Columns count characters, not bytes.
+@derive(Copy, Eq)
+pub struct Position {
+    pub line: u32
+    pub col: u32
+}
+
+/// One named source text and where each of its lines starts.
+pub struct Source {
+    pub name: str
+    pub text: str
+    priv line_starts: Vec<u32>
+}
+
+pub fn Source.new(move name: str, move text: str) -> Source {
+    let line_starts: Vec<u32> = [0]
+    for i in 0..text.len() {
+        if text.byte(i) == '\n' {
+            line_starts.push((i + 1).to_u32())
+        }
+    }
+    Source { name, text, line_starts }
+}
+
+/// The line and column of the byte at `offset`.
+pub fn Source.position(s: Source, offset: u32) -> Position {
+    let low: u64 = 0
+    let high = s.line_starts.len()
+    while high - low > 1 {
+        let middle = low + (high - low) / 2
+        if s.line_starts[middle] <= offset {
+            low = middle
+        } else {
+            high = middle
+        }
+    }
+    let col: u32 = 1
+    for i in s.line_starts[low].to_u64()..offset.to_u64() {
+        if s.text.byte(i) & 0xC0 != 0x80 {
+            col += 1
+        }
+    }
+    Position { line: low.to_u32() + 1, col }
+}
+
+/// `FILE:LINE:COL` for a diagnostic.
+pub fn Source.locate(s: Source, span: Span) -> str {
+    if span == Span.world() {
+        return "<world>:0:0"
+    }
+    let at = s.position(span.start)
+    "${s.name}:${at.line}:${at.col}"
+}

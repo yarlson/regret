@@ -1,0 +1,4 @@
+# The same rows in the new schema: id, name(last, first).
+migrated(row(v2(1, name(lovelace, ada)),
+         row(v2(2, name(turing, alan)),
+         row(v2(3, name(hopper, grace)), end))))

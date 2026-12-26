@@ -1,0 +1,4 @@
+# Three rows in the old schema: id, first name, last name.
+migrate(row(v1(1, ada, lovelace),
+        row(v1(2, alan, turing),
+        row(v1(3, grace, hopper), end))))

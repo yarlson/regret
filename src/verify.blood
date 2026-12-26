@@ -1,0 +1,223 @@
+namespace regret
+
+/// A program that obeys every law, with what the backend needs to know about it.
+pub struct VerifiedProgram {
+    pub program: Program
+    pub shapes: Shapes
+    /// Indices of the rules a run may begin with.
+    pub starts: Vec<u64>
+    /// Indices of the rules a run may end with.
+    pub ends: Vec<u64>
+    pub default_fwd: Option<str>
+    pub default_bwd: Option<str>
+    pub source_name: str
+    /// Where each symbol was first mentioned, by symbol id - 1; 0:0 for the world's.
+    pub symbol_sites: Vec<Position>
+    /// Where each rule starts, by rule index; 0:0 for the world rule.
+    pub rule_sites: Vec<Position>
+}
+
+/// A program REGRET will not run, and why.
+pub struct Rejected {
+    pub program: Program
+    pub diagnostics: Vec<Diagnostic>
+}
+
+/// E005: one name, one arity.
+priv fn check_arities(src: Source, program: Program, index: u64, mut out: Vec<Diagnostic>) {
+    for id in program.rule_terms(program.rules[index]) {
+        let node = program.nodes[id]
+        if node.kind is .Con(symbol) && program.symbols[symbol - 1].arity != node.arity {
+            out.push(arity_mismatch(src, program, symbol, node, .Some(index)))
+        }
+    }
+}
+
+priv fn locate_node(src: Source, program: Program, id: u32) -> str {
+    src.locate(program.nodes[id].span)
+}
+
+/// E001, E002, E003: every variable exactly once on each side.
+priv fn check_linearity(src: Source, program: Program, index: u64, mut out: Vec<Diagnostic>) {
+    for seen in program.occurrences(program.rules[index]) {
+        let name: view str = program.bindings[seen.binding].name
+        let left = seen.left.len()
+        let right = seen.right.len()
+        if right == 0 {
+            out.push(Diagnostic.disappeared(name, locate_node(src, program, seen.left[0]), index))
+        } else if left == 0 {
+            out.push(Diagnostic.unearned(name, locate_node(src, program, seen.right[0]), index))
+        } else if left > 1 {
+            out.push(Diagnostic.divided(name, left, "left", locate_node(src, program, seen.left[1]), index))
+        } else if right > 1 {
+            out.push(Diagnostic.divided(name, right, "right", locate_node(src, program, seen.right[1]), index))
+        }
+    }
+}
+
+/// E004, E008, E009: both sides must say something, something different, and keep the evidence.
+priv fn check_structure(src: Source, program: Program, index: u64, world: bool, mut out: Vec<Diagnostic>) {
+    let rule = program.rules[index]
+    if program.nodes[rule.lhs].kind is .Var(binding) {
+        out.push(Diagnostic.bare_side("left", program.bindings[binding].name, locate_node(src, program, rule.lhs), index))
+    } else if program.nodes[rule.rhs].kind is .Var(binding) {
+        out.push(Diagnostic.bare_side("right", program.bindings[binding].name, locate_node(src, program, rule.rhs), index))
+    } else if program.term_text(rule.lhs) == program.term_text(rule.rhs) {
+        out.push(Diagnostic.empty_gesture(src.locate(rule.span), index))
+    } else if world && !rule.is_world() {
+        if check_evidence(src, program, index) is .Some(diagnostic) {
+            out.push(diagnostic.clone())
+        }
+    }
+}
+
+priv fn side_of(program: Program, index: u64, forward: bool) -> u32 {
+    if forward {
+        program.rules[index].lhs
+    } else {
+        program.rules[index].rhs
+    }
+}
+
+priv fn root_symbol(program: Program, id: u32) -> u32 {
+    if program.nodes[id].kind is .Con(symbol) {
+        symbol
+    } else {
+        0
+    }
+}
+
+/// Reports the overlap of rules `first` and `second`, if their patterns unify.
+priv fn check_pair(src: Source, program: Program, first: u64, second: u64, forward: bool, mut out: Vec<Diagnostic>) {
+    let matched_first = Ref.plain(side_of(program, first, forward))
+    let matched_second = Ref.plain(side_of(program, second, forward))
+    let .Some(overlap) = unify(program, matched_first, matched_second) else {
+        return
+    }
+    let witness = Witness.new()
+    let shared = witness.text(program, overlap, matched_first)
+    let one = Reading {
+        term: witness.text(program, overlap, Ref.plain(side_of(program, first, !forward))),
+        at: src.locate(program.rules[first].span),
+    }
+    let other = Reading {
+        term: witness.text(program, overlap, Ref.plain(side_of(program, second, !forward))),
+        at: src.locate(program.rules[second].span),
+    }
+    // The world rule is not the author's to change, so blame the rule that is.
+    let culprit = if program.rules[second].is_world() {
+        first
+    } else {
+        second
+    }
+    let at = src.locate(program.rules[culprit].span)
+    let diagnostic = if forward {
+        Diagnostic.conflicted_future(shared, one, other, move at, culprit)
+    } else {
+        Diagnostic.disputed_past(shared, one, other, move at, culprit)
+    }
+    out.push(move diagnostic)
+}
+
+/// E006 forward, E007 backward: compares every pair of sound rules whose
+/// matched side has the same root.
+priv fn check_ambiguity(src: Source, program: Program, sound: Vec<u64>, forward: bool, mut out: Vec<Diagnostic>) {
+    let buckets: Map<u32, Vec<u64>> = Map.new()
+    for index in sound {
+        buckets.push_entry(root_symbol(program, side_of(program, index, forward)), index)
+    }
+    for first in sound {
+        let root = root_symbol(program, side_of(program, first, forward))
+        if buckets.get_view(root) is .Some(bucket) {
+            for i in 0..bucket.len() {
+                if bucket[i] > first {
+                    check_pair(src, program, first, bucket[i], forward, mut out)
+                }
+            }
+        }
+    }
+}
+
+/// Every law violation, in pipeline order then source order. A rule that fails
+/// one stage is not examined by later ones.
+priv fn find_violations(src: Source, program: Program) -> Vec<Diagnostic> {
+    let out: Vec<Diagnostic> = []
+    let sound: Vec<u64> = []
+    for i in 0..program.rules.len() {
+        sound.push(i)
+    }
+    for index in sound {
+        check_arities(src, program, index, mut out)
+    }
+    drop_blamed(mut sound, out)
+    for index in sound {
+        check_linearity(src, program, index, mut out)
+    }
+    drop_blamed(mut sound, out)
+    let world = has_world(program)
+    for index in sound {
+        check_structure(src, program, index, world, mut out)
+    }
+    drop_blamed(mut sound, out)
+    check_ambiguity(src, program, sound, true, mut out)
+    check_ambiguity(src, program, sound, false, mut out)
+    out
+}
+
+priv fn drop_blamed(mut sound: Vec<u64>, diagnostics: Vec<Diagnostic>) {
+    let blamed: Set<u64> = Set.new()
+    for diagnostic in diagnostics {
+        if diagnostic.rule is .Some(index) {
+            blamed.insert(index)
+        }
+    }
+    sound.retain { index => !blamed.contains(index) }
+}
+
+priv fn default_term(program: Program, shapes: Shapes, rules: Vec<u64>, forward: bool) -> Option<str> {
+    if has_world(program) || rules.is_empty() {
+        return .None
+    }
+    synthesize(program, shapes, side_of(program, rules[0], forward))
+}
+
+priv fn site(src: Source, span: Span) -> Position {
+    if span == Span.world() {
+        Position { line: 0, col: 0 }
+    } else {
+        src.position(span.start)
+    }
+}
+
+/// Links the world rule, enforces every law, and infers shapes and defaults.
+pub fn verify(src: Source, move program: Program) -> VerifiedProgram fails { Rejected } {
+    link_world(mut program)
+    let diagnostics = find_violations(src, program)
+    if !diagnostics.is_empty() {
+        fail Rejected { program, diagnostics }
+    }
+    let shapes = infer_shapes(program)
+    let starts = start_rules(program)
+    let ends = end_rules(program)
+    let default_fwd = default_term(program, shapes, starts, true)
+    let default_bwd = default_term(program, shapes, ends, false)
+    let symbol_sites: Vec<Position> = []
+    for symbol in program.symbols {
+        symbol_sites.push(site(src, symbol.span))
+    }
+    let rule_sites: Vec<Position> = []
+    for rule in program.rules {
+        rule_sites.push(site(src, rule.span))
+    }
+    VerifiedProgram {
+        program,
+        shapes,
+        starts,
+        ends,
+        default_fwd,
+        default_bwd,
+        source_name: src.name.clone(),
+        symbol_sites,
+        rule_sites,
+    }
+}

@@ -1,0 +1,2 @@
+# One page in, the same page twice out.
+photocopy($page) <-> stack($page, $page)

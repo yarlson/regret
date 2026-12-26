@@ -1,0 +1,3 @@
+# Even REGRET cannot unsend an email to your ex.
+draft($who, $words)   <-> outside(email($who, $words), nothing, sigh)
+inside(sigh, $diary)  <-> sent($diary)

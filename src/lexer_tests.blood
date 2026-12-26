@@ -1,0 +1,108 @@
+namespace regret
+
+/// The kinds and spellings `text` lexes to, space separated.
+priv fn spelled(text: str) -> str fails { Diagnostic } {
+    let out = ""
+    for token in lex(source_of(text))? {
+        let piece = match token.kind {
+            .Name => "name:${token.text}",
+            .Quoted => "quoted:${token.text}",
+            .Variable => "var:${token.text}",
+            .Exchange => "<->",
+            .Open => "(",
+            .Close => ")",
+            .Comma => ",",
+            .End => "end",
+        }
+        if !out.is_empty() {
+            out.push(" ")
+        }
+        out.push(piece)
+    }
+    out
+}
+
+test "every token kind" {
+    assert spelled(r#"f($x, "a b", 1) <-> v_2"#)? == "name:f ( var:x , quoted:a b , name:1 ) <-> name:v_2 end"
+}
+
+test "comments and whitespace are insignificant" {
+    assert spelled("# a <-> b\r\n\ta # ( \" $\n <->b")? == "name:a <-> name:b end"
+    assert spelled("  # only a comment")? == "end"
+}
+
+test "quoted names decode their escapes" {
+    assert spelled(r#""q\"b\\n\nt\t ü""#)? == "quoted:q\"b\\n\nt\t ü end"
+}
+
+test "a bare underscore asks to be forgotten" {
+    let expected = r"error[E010] incoherent statement
+
+  A bare `_` names nothing.
+
+  hint: You are asking me to forget.
+
+  at t.oops:1:3
+"
+    assert report("f(_) <-> a") == expected
+    assert report(r"$_ <-> a").contains("hint: You are asking me to forget.")
+}
+
+test "names may contain but not start with an underscore" {
+    assert spelled("a_ 1_b")? == "name:a_ name:1_b end"
+    assert report("_a <-> b").contains("Names start with a letter or digit.")
+}
+
+test "an arrow only goes one way" {
+    assert report("a -> b").contains("hint: And how do we get back?")
+    assert report("a - b").contains("Unexpected character `-`.")
+    assert report("a <- b").contains("The only operator is `<->`.")
+}
+
+test "nothing is assigned" {
+    let hint = "hint: Nothing is assigned here. Things only become."
+    assert report("a = b").contains(hint)
+    assert report("a <= b").contains(hint)
+    assert report("a <=> b").contains(hint)
+}
+
+test "a variable is one token" {
+    assert report(r"f($ x) <-> a").contains("`$` needs a name right after it")
+    assert codes(r#"f($"x") <-> a"#) == "E010"
+}
+
+test "unexpected characters are shown whole and located by character" {
+    let found = report("\"üü\" <-> é")
+    assert found.contains("Unexpected character `é`.")
+    assert found.contains("at t.oops:1:10")
+    assert report("a <-> \x01").contains("Unexpected control character.")
+}
+
+test "names are at most 255 bytes" {
+    let longest = ""
+    for _ in 0..255 {
+        longest.push("n")
+    }
+    assert codes("$longest <-> b") == ""
+    assert codes("\"$longest\" <-> b") == ""
+    let over = "${longest}n"
+    assert report("$over <-> b").contains("Names are at most 255 bytes long.")
+    assert report("\"$over\" <-> b").contains("A quoted name is at most 255 bytes long.")
+    assert report("$$$over <-> b").contains("Names are at most 255 bytes long.")
+}
+
+test "malformed quoted names" {
+    assert report("\"a <-> b").contains("This quoted name never ends.")
+    assert report("\"a\\").contains("Unknown escape.")
+    assert report(r#""a\r" <-> b"#).contains("Unknown escape.")
+    assert report("\"a\0\" <-> b").contains("A quoted name cannot contain NUL.")
+}
+
+test "a quoted name may be empty" {
+    assert spelled(r#""" <-> b"#)? == "quoted: <-> name:b end"
+    assert spelled(r#"f("", "") <-> """#)? == "name:f ( quoted: , quoted: ) <-> quoted: end"
+    let verified = accept(r#""" <-> b"#)?
+    let rule = verified.program.rules[0]
+    assert verified.program.rule_text(rule) == r#""" <-> b"#
+    assert codes(verified.program.rule_text(rule)) == ""
+}

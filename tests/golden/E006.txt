@@ -1,0 +1,10 @@
+error[E006] conflicted future
+
+  tired
+
+  could become sleep (tests/golden/E006.oops:2:1)
+  or scroll (tests/golden/E006.oops:3:1)
+
+  I will not choose your life for you.
+
+  at tests/golden/E006.oops:3:1

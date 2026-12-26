@@ -1,0 +1,110 @@
+namespace regret
+
+/// `forward | backward` defaults, or `none` for each that is missing.
+priv fn defaults(text: str) -> str fails { Diagnostic, Rejected } {
+    let verified = accept(text)?
+    let forward = "none"
+    let backward = "none"
+    if verified.default_fwd is .Some(term) {
+        forward = term.clone()
+    }
+    if verified.default_bwd is .Some(term) {
+        backward = term.clone()
+    }
+    "$forward | $backward"
+}
+
+test "a rule is compared with itself under fresh variables" {
+    let verified = accept(r"grow($x) <-> grow(s($x))")?
+    assert verified.starts.is_empty()
+    assert verified.ends.is_empty()
+    assert verified.default_fwd.is_none() && verified.default_bwd.is_none()
+}
+
+test "a pure cycle has no beginning and no default" {
+    assert defaults("a <-> b  b <-> a")? == "none | none"
+}
+
+test "beginnings and endings are found" {
+    let verified = accept(r"a($x) <-> b($x)  b($y) <-> c($y)")?
+    assert verified.starts.len() == 1 && verified.starts[0] == 0
+    assert verified.ends.len() == 1 && verified.ends[0] == 1
+}
+
+test "a recursive slot with a base case does not hang synthesis" {
+    let text = r"begin($x) <-> loop($x, z)  loop($x, $n) <-> loop(s($x), s($n))"
+    assert defaults(text)? == "begin(s(s(s(z)))) | none"
+}
+
+test "a slot with no finite inhabitant takes an atom" {
+    assert defaults(r"begin($x) <-> loop(s(s($x)))")? == "begin(gold) | loop(s(s(gold)))"
+}
+
+test "friendly atoms avoid every name the program uses" {
+    assert defaults(r"use($x, $y, $z, $w) <-> gold($x, $y, $z, $w, diamonds)")? == "use(cash, item4, item5, item6) | gold(cash, item4, item5, item6, diamonds)"
+}
+
+/// `count` copies of `item`, comma separated.
+priv fn listed(item: str, count: u64) -> str {
+    let out = item.clone()
+    for _ in 1..count {
+        out.push(", ")
+        out.push(item)
+    }
+    out
+}
+
+test "an absurdly large default is not attempted" {
+    let names = ""
+    let nodes = ""
+    for i in 0..14 {
+        if i > 0 {
+            names.push(", ")
+            nodes.push(", ")
+        }
+        let group = ""
+        for j in 0..14 {
+            if j > 0 {
+                group.push(", ")
+            }
+            group.push("$$v${i}_$j")
+        }
+        names.push(group)
+        nodes.push("f($group)")
+    }
+    // `f` holds `f` or `leaf` in every argument, so three levels are 14^3 terms.
+    let text = "k($names) <-> f($nodes)  b <-> f(${listed("leaf", 14)})"
+    assert defaults(text)? == "none | none"
+}
+
+test "a world program has no default" {
+    assert defaults(r"a($r) <-> outside($r, nil, ok)")? == "none | none"
+}
+
+test "the shapes report" {
+    let text = "enter($$vault)              <-> rob($$vault, empty)\nrob(item($$x, $$xs), $$bag)   <-> rob($$xs, item($$x, $$bag))\nrob(empty, $$bag)           <-> flee($$bag)\n"
+    let expected = r"shapes:
+  enter(empty | item/2)
+  rob(empty | item/2, empty | item/2)
+  item(any, empty | item/2)
+  flee(empty | item/2)
+beginnings:
+  t.oops:1:1  enter($vault)
+endings:
+  t.oops:3:1  flee($bag)
+default forward:  enter(item(gold, item(cash, item(diamonds, empty))))
+default backward: flee(item(gold, item(cash, item(diamonds, empty))))
+"
+    assert format_shapes(source_of(text), accept(text)?) == expected
+}
+
+test "the shapes report says why there is nothing to show" {
+    let cycle = format_shapes(source_of("a <-> b  b <-> a"), accept("a <-> b  b <-> a")?)
+    assert cycle.contains("(no constructor takes arguments)")
+    assert cycle.contains("beginnings:\n  (none)")
+    assert cycle.contains("default forward:  none (use --input)")
+    let world = r"a($r) <-> outside($r, nil, ok)"
+    assert format_shapes(source_of(world), accept(world)?).contains("none (a program that touches the world has no default)")
+    let endless = r"begin($x) <-> loop(s(s($x)))"
+    assert format_shapes(source_of(endless), accept(endless)?).contains("s/1 (never ends; any)")
+}

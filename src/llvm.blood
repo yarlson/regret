@@ -1,0 +1,434 @@
+namespace regret
+
+// The LLVM backend: one verified program becomes one module of textual,
+// opaque-pointer IR (SPEC.md section 5). The runtime owns everything else.
+
+/// Which way a step rewrites.
+@derive(Copy, Eq)
+pub enum Direction {
+    Forward,
+    Backward,
+}
+
+priv fn push_hex_byte(mut out: str, b: u8) {
+    let digits = "0123456789ABCDEF"
+    let high = (b >> 4).to_u64()
+    let low = (b & 0x0F).to_u64()
+    out.push("\\")
+    out.push(digits[high..high + 1])
+    out.push(digits[low..low + 1])
+}
+
+/// Appends a private NUL-terminated constant holding the exact bytes of `text`.
+priv fn push_c_string(mut out: str, name: str, text: str) {
+    out.push("$name = private unnamed_addr constant [${text.len() + 1} x i8] c\"")
+    let chunk: u64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == '"' || b == '\\' || b < 0x20 || b >= 0x7F {
+            // Every byte of a multi-byte character is escaped, so a chunk
+            // always begins and ends between characters.
+            if i > chunk {
+                out.push(text[chunk..i])
+            }
+            push_hex_byte(mut out, b)
+            chunk = i + 1
+        }
+    }
+    if text.len() > chunk {
+        out.push(text[chunk..])
+    }
+    out.push("\\00\", align 1\n")
+}
+
+/// The default ending safe to embed when no `.out` fixture names one: the right
+/// side of a lone ground rule. Any other program's ending is found by running
+/// forward from its beginning, which the runtime does itself.
+pub fn embedded_default_bwd(vp: VerifiedProgram) -> Option<str> {
+    if vp.program.rules.len() != 1 {
+        return .None
+    }
+    let rhs = vp.program.rules[0].rhs
+    for id in vp.program.subterms(rhs) {
+        if vp.program.nodes[id].kind is .Var(_) {
+            return .None
+        }
+    }
+    .Some(vp.program.term_text(rhs))
+}
+
+priv fn push_metadata(vp: VerifiedProgram, default_fwd: Option<str>, default_bwd: Option<str>, mut out: str) {
+    let symbols = vp.program.symbols.len()
+    let rules = vp.program.rules.len()
+    push_c_string(mut out, "@.src", vp.source_name)
+    for i in 0..symbols {
+        push_c_string(mut out, "@.sym.${i + 1}", vp.program.symbols[i].name)
+    }
+    for i in 0..rules {
+        push_c_string(mut out, "@.rule.${i + 1}", vp.program.rule_text(vp.program.rules[i]))
+    }
+    let forward = "null"
+    if default_fwd is .Some(term) {
+        push_c_string(mut out, "@.default.fwd", term)
+        forward = "@.default.fwd"
+    }
+    let backward = "null"
+    if default_bwd is .Some(term) {
+        push_c_string(mut out, "@.default.bwd", term)
+        backward = "@.default.bwd"
+    }
+    out.push("\n@regret_source_name = constant ptr @.src, align 8\n")
+
+    out.push("@regret_symbols = constant [$symbols x %Sym] [\n")
+    for i in 0..symbols {
+        let at = vp.symbol_sites[i]
+        let comma = if i + 1 < symbols {
+            ","
+        } else {
+            ""
+        }
+        out.push("  %Sym { ptr @.sym.${i + 1}, i32 ${vp.program.symbols[i].arity}, i32 ${at.line}, i32 ${at.col} }$comma\n")
+    }
+    out.push("], align 8\n")
+    out.push("@regret_symbol_count = constant i32 $symbols, align 4\n")
+
+    out.push("@regret_rules = constant [$rules x %Rule] [\n")
+    for i in 0..rules {
+        let at = vp.rule_sites[i]
+        let effect = vp.program.rules[i].effect_kind
+        let comma = if i + 1 < rules {
+            ","
+        } else {
+            ""
+        }
+        out.push("  %Rule { ptr @.rule.${i + 1}, i32 ${at.line}, i32 ${at.col}, i32 $effect }$comma\n")
+    }
+    out.push("], align 8\n")
+    out.push("@regret_rule_count = constant i32 $rules, align 4\n")
+    out.push("@regret_default_fwd = constant ptr $forward, align 8\n")
+    out.push("@regret_default_bwd = constant ptr $backward, align 8\n")
+}
+
+/// A shell of the matched side: a node the rewrite may give a new identity.
+priv struct Shell {
+    reg: str
+    symbol: u32
+    arity: u64
+    /// The registers holding the children it had when matched.
+    held: Vec<str>
+    reused: bool
+}
+
+/// A constructor of the produced side and the shell that will carry it.
+priv struct Product {
+    node: u32
+    symbol: u32
+    arity: u64
+    /// Empty until a shell is assigned.
+    reg: str
+    /// The matched shell taken over, or `None` for a new one.
+    shell: Option<u64>
+}
+
+/// The text of one rule's blocks and the names used so far in them.
+priv struct Block {
+    out: str
+    /// `r<id>`: prefixes every label and register of the rule.
+    prefix: str
+    next: u64
+    shells: Vec<Shell>
+    /// The register holding each variable, by binding id.
+    bound: Map<u32, str>
+    /// The out-of-memory blocks, which follow the rule's own.
+    cleanup: str
+}
+
+priv fn fresh(mut block: Block, kind: str) -> str {
+    block.next += 1
+    "${block.prefix}.$kind${block.next}"
+}
+
+/// Loads `arity` from the node in `reg` and leaves for `miss` unless it is `arity`.
+priv fn check_arity(mut block: Block, reg: str, arity: u64, miss: str) {
+    let at = fresh(mut block, "p")
+    let found = fresh(mut block, "a")
+    let same = fresh(mut block, "c")
+    let pass = fresh(mut block, "m")
+    block.out.push("  %$at = getelementptr inbounds %Term, ptr $reg, i32 0, i32 1\n")
+    block.out.push("  %$found = load i32, ptr %$at, align 4\n")
+    block.out.push("  %$same = icmp eq i32 %$found, $arity\n")
+    block.out.push("  br i1 %$same, label %$pass, label %$miss\n$pass:\n")
+}
+
+priv fn check_symbol(mut block: Block, reg: str, symbol: u32, miss: str) {
+    let found = fresh(mut block, "s")
+    let same = fresh(mut block, "c")
+    let pass = fresh(mut block, "m")
+    block.out.push("  %$found = load i32, ptr $reg, align 4\n")
+    block.out.push("  %$same = icmp eq i32 %$found, $symbol\n")
+    block.out.push("  br i1 %$same, label %$pass, label %$miss\n$pass:\n")
+}
+
+priv fn child_address(mut block: Block, reg: str, index: u64) -> str {
+    let at = fresh(mut block, "p")
+    block.out.push("  %$at = getelementptr inbounds %Term, ptr $reg, i32 0, i32 2, i64 $index\n")
+    "%$at"
+}
+
+/// Matches the children of a node whose own symbol and arity are already
+/// checked, recording it as a shell and capturing every variable.
+priv fn match_children(program: Program, mut block: Block, pattern: u32, reg: str, symbol: u32, miss: str) {
+    let args = program.args(pattern)
+    let shell = block.shells.len()
+    block.shells.push(Shell { reg: reg.clone(), symbol, arity: args.len(), held: [], reused: false })
+    for i in 0..args.len() {
+        let address = child_address(mut block, reg, i)
+        let value = "%${fresh(mut block, "v")}"
+        block.out.push("  $value = load ptr, ptr $address, align 8\n")
+        block.shells[shell].held.push(value.clone())
+        match program.nodes[args[i]].kind {
+            .Var(binding) => {
+                block.bound.insert(binding, value.clone())
+            }
+            .Con(inner) => {
+                check_symbol(mut block, value, inner, miss)
+                check_arity(mut block, value, program.nodes[args[i]].arity, miss)
+                match_children(program, mut block, args[i], value, inner, miss)
+            }
+        }
+    }
+}
+
+/// The constructors of the produced side, outermost and leftmost first.
+priv fn products(program: Program, side: u32) -> Vec<Product> {
+    let out: Vec<Product> = []
+    for id in program.subterms(side) {
+        let node = program.nodes[id]
+        if node.kind is .Con(symbol) {
+            out.push(Product { node: id, symbol, arity: node.arity, reg: "", shell: .None })
+        }
+    }
+    out
+}
+
+/// Gives matched shells to produced constructors of the same size, those of the
+/// same name first. What is left over is allocated or freed.
+priv fn plan_reuse(mut block: Block, mut made: Vec<Product>) {
+    let passes: [bool; 2] = [true, false]
+    for pass in 0u64..2u64 {
+        let same_name = passes[pass]
+        for i in 0..made.len() {
+            if made[i].shell.is_some() {
+                continue
+            }
+            for j in 0..block.shells.len() {
+                let fits = !block.shells[j].reused && block.shells[j].arity == made[i].arity && (!same_name || block.shells[j].symbol == made[i].symbol)
+                if fits {
+                    block.shells[j].reused = true
+                    made[i].shell = .Some(j)
+                    made[i].reg = block.shells[j].reg.clone()
+                    break
+                }
+            }
+        }
+    }
+}
+
+/// Allocates every shell the rewrite lacks, before anything is written. Failed
+/// allocation `n` leaves for `oom.<rule>.n`, which frees shell `n - 1` and falls
+/// through to the block for `n - 1`; the last returns -1. So the cleanup grows
+/// with the number of shells, not with its square.
+priv fn push_allocations(mut block: Block, mut made: Vec<Product>) {
+    let count: u64 = 0
+    let previous = ""
+    for i in 0..made.len() {
+        if made[i].shell.is_some() {
+            continue
+        }
+        let reg = fresh(mut block, "new")
+        let null = fresh(mut block, "null")
+        let ok = fresh(mut block, "ok")
+        let oom = "oom.${block.prefix}.$count"
+        block.out.push("  %$reg = call ptr @rt_alloc(i32 ${made[i].symbol}, i32 ${made[i].arity})\n")
+        block.out.push("  %$null = icmp eq ptr %$reg, null\n")
+        block.out.push("  br i1 %$null, label %$oom, label %$ok\n$ok:\n")
+        block.cleanup.push("$oom:\n")
+        if count == 0 {
+            block.cleanup.push("  ret i32 -1\n")
+        } else {
+            block.cleanup.push("  call void @rt_free_shell(ptr $previous)\n")
+            block.cleanup.push("  br label %oom.${block.prefix}.${count - 1}\n")
+        }
+        made[i].reg = "%$reg"
+        previous = "%$reg"
+        count += 1
+    }
+}
+
+/// The register that becomes child `node` of a produced constructor.
+priv fn value_of(program: Program, block: Block, made: Vec<Product>, node: u32) -> str {
+    if program.nodes[node].kind is .Var(binding) {
+        return block.bound.lookup(binding) ?? "null"
+    }
+    for product in made {
+        if product.node == node {
+            return product.reg.clone()
+        }
+    }
+    "null"
+}
+
+/// Writes only what differs from what a reused shell already holds.
+priv fn push_writes(program: Program, mut block: Block, made: Vec<Product>) {
+    for product in made {
+        let shell = product.shell
+        let renamed = if shell is .Some(j) {
+            block.shells[j].symbol != product.symbol
+        } else {
+            true
+        }
+        if renamed {
+            block.out.push("  store i32 ${product.symbol}, ptr ${product.reg}, align 4\n")
+        }
+        let args = program.args(product.node)
+        for i in 0..args.len() {
+            let value = value_of(program, block, made, args[i])
+            let unchanged = if shell is .Some(j) {
+                block.shells[j].held[i] == value
+            } else {
+                false
+            }
+            if !unchanged {
+                let address = child_address(mut block, product.reg, i)
+                block.out.push("  store ptr $value, ptr $address, align 8\n")
+            }
+        }
+    }
+}
+
+/// One rule in one direction: match, probe, then commit.
+priv fn emit_rule(program: Program, index: u64, direction: Direction, miss: str) -> str {
+    let rule = program.rules[index]
+    let id = index + 1
+    let from = if direction == .Forward {
+        rule.lhs
+    } else {
+        rule.rhs
+    }
+    let into = if direction == .Forward {
+        rule.rhs
+    } else {
+        rule.lhs
+    }
+    let block = Block { out: "r$id:\n", prefix: "r$id", next: 0, shells: [], bound: Map.new(), cleanup: "" }
+    let root = "%root"
+    if program.nodes[from].kind is .Con(symbol) {
+        match_children(program, mut block, from, root, symbol, miss)
+    }
+    block.out.push("  %r$id.probe = icmp eq i32 %commit, 0\n")
+    block.out.push("  br i1 %r$id.probe, label %r$id.dry, label %r$id.commit\n")
+    block.out.push("r$id.dry:\n  ret i32 $id\n")
+    block.out.push("r$id.commit:\n")
+    let made = products(program, into)
+    plan_reuse(mut block, mut made)
+    push_allocations(mut block, mut made)
+    push_writes(program, mut block, made)
+    // A verified rule always produces a constructor at its root.
+    if made[0].reg != root {
+        block.out.push("  store ptr ${made[0].reg}, ptr %slot, align 8\n")
+    }
+    for shell in block.shells {
+        if !shell.reused {
+            block.out.push("  call void @rt_free_shell(ptr ${shell.reg})\n")
+        }
+    }
+    block.out.push("  ret i32 $id\n")
+    block.out.push(block.cleanup)
+    block.out.clone()
+}
+
+/// The indices of the rules matching each root symbol, by symbol id - 1, each in
+/// source order.
+priv fn buckets(program: Program, direction: Direction) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = []
+    for _ in 0..program.symbols.len() {
+        out.push([])
+    }
+    for i in 0..program.rules.len() {
+        let rule = program.rules[i]
+        let side = if direction == .Forward {
+            rule.lhs
+        } else {
+            rule.rhs
+        }
+        if program.nodes[side].kind is .Con(symbol) {
+            out[symbol.to_u64() - 1].push(i)
+        }
+    }
+    out
+}
+
+/// `regret_step_fwd` and `regret_step_bwd` are the same function read two ways.
+priv fn emit_step(vp: VerifiedProgram, direction: Direction, mut out: str) {
+    let name = if direction == .Forward {
+        "regret_step_fwd"
+    } else {
+        "regret_step_bwd"
+    }
+    let by_root = buckets(vp.program, direction)
+    out.push("\ndefine i32 @$name(ptr %slot, i32 %commit) {\n")
+    out.push("entry:\n")
+    out.push("  %root = load ptr, ptr %slot, align 8\n")
+    out.push("  %sym = load i32, ptr %root, align 4\n")
+    out.push("  switch i32 %sym, label %miss [\n")
+    for i in 0..by_root.len() {
+        if !by_root[i].is_empty() {
+            out.push("    i32 ${i + 1}, label %sym${i + 1}\n")
+        }
+    }
+    out.push("  ]\n")
+    for i in 0..by_root.len() {
+        let rules = by_root[i].len()
+        if rules == 0 {
+            continue
+        }
+        let symbol = i + 1
+        // One global arity per name, so one check covers the bucket.
+        out.push("sym$symbol:\n")
+        out.push("  %sym$symbol.p = getelementptr inbounds %Term, ptr %root, i32 0, i32 1\n")
+        out.push("  %sym$symbol.a = load i32, ptr %sym$symbol.p, align 4\n")
+        out.push("  %sym$symbol.c = icmp eq i32 %sym$symbol.a, ${vp.program.symbols[i].arity}\n")
+        out.push("  br i1 %sym$symbol.c, label %r${by_root[i][0] + 1}, label %miss\n")
+        for at in 0..rules {
+            let miss = if at + 1 < rules {
+                "r${by_root[i][at + 1] + 1}"
+            } else {
+                "miss"
+            }
+            out.push(emit_rule(vp.program, by_root[i][at], direction, miss))
+        }
+    }
+    out.push("miss:\n  ret i32 0\n}\n")
+}
+
+/// The whole module for `vp`. An empty `target_triple` leaves the target unset.
+pub fn emit_llvm(vp: VerifiedProgram, target_triple: str, default_fwd: Option<str>, default_bwd: Option<str>) -> str {
+    let out = ""
+    if !target_triple.is_empty() {
+        out.push("target triple = \"$target_triple\"\n\n")
+    }
+    out.push("%Term = type { i32, i32, [0 x ptr] }\n")
+    out.push("%Sym = type { ptr, i32, i32, i32 }\n")
+    out.push("%Rule = type { ptr, i32, i32, i32 }\n\n")
+    push_metadata(vp, default_fwd, default_bwd, mut out)
+    out.push("\ndeclare ptr @rt_alloc(i32, i32)\n")
+    out.push("declare void @rt_free_shell(ptr)\n")
+    out.push("declare i32 @rt_main(i32, ptr)\n")
+    emit_step(vp, .Forward, mut out)
+    emit_step(vp, .Backward, mut out)
+    out.push("\ndefine i32 @main(i32 %argc, ptr %argv) {\n")
+    out.push("entry:\n")
+    out.push("  %status = call i32 @rt_main(i32 %argc, ptr %argv)\n")
+    out.push("  ret i32 %status\n}\n")
+    out
+}

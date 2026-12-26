@@ -1,0 +1,7 @@
+error[E008] empty gesture
+
+  Both sides of this rule are the same.
+
+  You have described staying put and called it change.
+
+  at tests/golden/E008.oops:2:1

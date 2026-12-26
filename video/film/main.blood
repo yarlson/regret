@@ -1,0 +1,75 @@
+/// REGRET. 68 seconds that run forward, apologise, and run back.
+/// `--set overlays=false` leaves only the world, for the round-trip test.
+namespace bloodshot.regret
+
+impl bloodshot.Painter for Rig {
+    fn draw(r: Rig, sample: bloodshot.Sample, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+        let t = sample.t_ns
+        let w = tape(t)
+        let dark = t >= CODA || (r.overlays && t >= TURN && t < SORRY)
+        let card = !dark && on_card(w)
+        // The finale's water paints its own ground, under everything, so the root is left open there.
+        let ground: Option<ui.Color> = if t >= FINALE { .None } else { .Some(if card { CARD } else { INK }) }
+        let root = v.style(ui.Style { bg: ground })
+        // The clock held still for the whole frame, for text and counters.
+        let held = bloodshot.frame_to_ns(sample.frame, bloodshot.Fps(60u32))
+        v.stack("root", ui.Box { style: root, w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
+            stage.set_cinema_grade(grade(card, !dark && t < CODA && on_page(w)))
+            if t >= CODA { coda(r, t, mut stage, mut v) }
+            else if dark { terminal(r, t, mut stage, mut v) }
+            else {
+                world(r, w, tape_frame(held), mut stage, mut v)
+                if r.overlays && t >= SORRY {
+                    apology(r, t, mut stage, mut v)
+                    tape_hud(r, held, mut stage, mut v)
+                }
+            }
+        }
+    }
+}
+
+priv fn face(slot: u8, path: str, mut fonts: Vec<bloodshot.FontSpec>) -> bloodshot.FaceTable needs { bloodshot.TextHost } fails { bloodshot.Error } {
+    if !bloodshot.register_font_file(path, slot) { fail bloodshot.err(bloodshot.ErrorKind.Host, "missing $path") }
+    fonts.push(bloodshot.FontSpec { slot, spec: path.clone() })
+    match bloodshot.FaceTable.measure(slot) {
+        .Some(table) => table
+        .None => fail bloodshot.err(bloodshot.ErrorKind.Host, "cannot measure $path")
+    }
+}
+
+priv fn film(overlays: bool, sound: bool) -> bloodshot.Scene<Rig> needs { std.sys.Fs, bloodshot.TextHost } fails { bloodshot.Error } {
+    let seq = bloodshot.Seq.new()
+    seq.seek(END)
+    let fonts: Vec<bloodshot.FontSpec> = []
+    let serif = face(16u8, "assets/regret/SourceSerif4Display-Semibold.ttf", mut fonts)?
+    let code = face(17u8, "assets/fonts/openmono-brand-700.ttf", mut fonts)?
+    let big = bloodshot.TypeBox.measure(150.0, 16u8)
+    let body = bloodshot.TypeBox.measure(60.0, 16u8)
+    let clips: Vec<bloodshot.AudioClip> = []
+    if sound {
+        bloodshot.write_wav_i16("target/regret.wav", mix())?
+        clips.push(bloodshot.AudioClip.single("target/regret.wav"))
+    }
+    bloodshot.Scene<Rig> {
+        title: "REGRET", duration_ns: END, tl: seq.compile_timeline()?
+        spec: bloodshot.CanvasSpec { shutter_samples: bloodshot.SubSamples(8u8), ..bloodshot.CanvasSpec.hd1080p60() }
+        rig: Rig { serif: move serif, code: move code, big, body, overlays }
+        fonts: move fonts, audio: move clips, cuts: film_cuts()
+    }
+}
+
+pub fn main() -> u8 {
+    provide { bloodshot.FilmHost } {
+        let params = try { bloodshot.FilmParams.parse(std.os.args())? } catch { u => return cli.report(u) }
+        try {
+            params.apply_cli_overrides()?
+            let overlays = params.boolean(bloodshot.BoolParam { name: "overlays", initial: true, domain: .Edit, help: "Film-time overlays; off for the round-trip test" })?
+            match params.finish()? {
+                .Some(opts) => bloodshot.run_scene_cli(film(overlays, opts.uses_audio())?, opts)
+                .None => 0u8
+            }
+        } catch {
+            e => { std.sys.Stdio.eprintln("REGRET: ${e.detail}"); 1u8 }
+        }
+    }
+}

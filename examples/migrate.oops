@@ -1,0 +1,7 @@
+# A schema migration whose rollback is never written.
+migrate($rows) <-> up($rows, end)
+up(row(v1($id, $first, $last), $rest), $done)
+  <-> up($rest, row(v2($id, name($last, $first)), $done))
+up(end, $done)                 <-> rewind($done, end)
+rewind(row($r, $rest), $done)  <-> rewind($rest, row($r, $done))
+rewind(end, $done)             <-> migrated($done)

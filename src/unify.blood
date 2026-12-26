@@ -1,0 +1,165 @@
+namespace regret
+
+/// A term read in one of several copies. The same node in another copy has
+/// different variables, which standardizes a rule apart from itself.
+@derive(Copy)
+pub struct Ref {
+    pub node: u32
+    pub copy: u32
+}
+
+/// Read `node` with its own variables.
+pub fn Ref.plain(node: u32) -> Ref {
+    Ref { node, copy: 0 }
+}
+
+/// Read `node` with freshened variables, distinct from those of any plain reading.
+pub fn Ref.fresh(node: u32) -> Ref {
+    Ref { node, copy: 1 }
+}
+
+pub struct Substitution {
+    priv bound: Map<u64, Ref>
+}
+
+priv fn variable_key(binding: u32, copy: u32) -> u64 {
+    (binding.to_u64() << 32) | copy.to_u64()
+}
+
+/// Follows bindings until reaching a constructor or a free variable.
+priv fn dereference(program: Program, substitution: Substitution, term: Ref) -> Ref {
+    let at = term
+    while program.nodes[at.node].kind is .Var(binding) {
+        if substitution.bound.lookup(variable_key(binding, at.copy)) is .Some(next) {
+            at = next
+        } else {
+            break
+        }
+    }
+    at
+}
+
+/// Whether the variable `key` appears inside `term`.
+priv fn occurs(program: Program, substitution: Substitution, key: u64, term: Ref) -> bool {
+    let work: Vec<Ref> = [term]
+    while work.try_pop() is .Some(next) {
+        let at = dereference(program, substitution, next)
+        match program.nodes[at.node].kind {
+            .Var(binding) => {
+                if variable_key(binding, at.copy) == key {
+                    return true
+                }
+            }
+            .Con(_) => {
+                for arg in program.args(at.node) {
+                    work.push(Ref { node: arg, copy: at.copy })
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Binds the variable `key` to `term` unless that would make an infinite term.
+priv fn bind_variable(program: Program, mut substitution: Substitution, key: u64, term: Ref) -> bool {
+    if program.nodes[term.node].kind is .Var(other) && variable_key(other, term.copy) == key {
+        return true
+    }
+    if occurs(program, substitution, key, term) {
+        return false
+    }
+    substitution.bound.insert(key, term)
+    true
+}
+
+/// The most general unifier of two terms (Robinson, with occurs check).
+pub fn unify(program: Program, left: Ref, right: Ref) -> Option<Substitution> {
+    let substitution = Substitution { bound: Map.new() }
+    let work: Vec<(Ref, Ref)> = [(left, right)]
+    while work.try_pop() is .Some(pair) {
+        let a = dereference(program, substitution, pair.0)
+        let b = dereference(program, substitution, pair.1)
+        match program.nodes[a.node].kind {
+            .Var(x) => {
+                if !bind_variable(program, mut substitution, variable_key(x, a.copy), b) {
+                    return .None
+                }
+            }
+            .Con(f) => {
+                match program.nodes[b.node].kind {
+                    .Var(y) => {
+                        if !bind_variable(program, mut substitution, variable_key(y, b.copy), a) {
+                            return .None
+                        }
+                    }
+                    .Con(g) => {
+                        let left_args = program.args(a.node)
+                        let right_args = program.args(b.node)
+                        if f != g || left_args.len() != right_args.len() {
+                            return .None
+                        }
+                        for i in 0..left_args.len() {
+                            work.push((Ref { node: left_args[i], copy: a.copy }, Ref { node: right_args[i], copy: b.copy }))
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .Some(substitution)
+}
+
+/// Prints terms as ground facts, naming each variable a substitution leaves free
+/// `witness0`, `witness1`, ... in the order first printed.
+pub struct Witness {
+    priv names: Map<u64, str>
+    priv next: u64
+}
+
+pub fn Witness.new() -> Witness {
+    Witness { names: Map.new(), next: 0 }
+}
+
+priv fn name_witness(mut witness: Witness, program: Program, key: u64) -> str {
+    if witness.names.get_view(key) is .Some(name) {
+        return name.to_owned()
+    }
+    loop {
+        let name = "witness${witness.next}"
+        witness.next += 1
+        if program.symbol_id(name).is_none() {
+            witness.names.insert(key, name.clone())
+            return name
+        }
+    }
+}
+
+priv fn push_ground(mut witness: Witness, program: Program, substitution: Substitution, term: Ref, mut out: str) {
+    let at = dereference(program, substitution, term)
+    match program.nodes[at.node].kind {
+        .Var(binding) => {
+            out.push(name_witness(mut witness, program, variable_key(binding, at.copy)))
+        }
+        .Con(symbol) => {
+            push_name(mut out, program.symbols[symbol - 1].name)
+            let args = program.args(at.node)
+            if !args.is_empty() {
+                out.push("(")
+                for i in 0..args.len() {
+                    if i > 0 {
+                        out.push(", ")
+                    }
+                    push_ground(mut witness, program, substitution, Ref { node: args[i], copy: at.copy }, mut out)
+                }
+                out.push(")")
+            }
+        }
+    }
+}
+
+/// The canonical text of `term` under `substitution`, fully ground.
+pub fn Witness.text(mut witness: Witness, program: Program, substitution: Substitution, term: Ref) -> str {
+    let out = ""
+    push_ground(mut witness, program, substitution, term, mut out)
+    out
+}
